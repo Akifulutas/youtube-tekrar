@@ -22,6 +22,8 @@
   const sliderFill = document.getElementById('slider-fill');
 
   const repeatInput = document.getElementById('repeat-input');
+  const repeatMinusBtn = document.getElementById('repeat-minus');
+  const repeatPlusBtn = document.getElementById('repeat-plus');
   const totalDurationEl = document.getElementById('total-duration');
 
   const formatMp3Btn = document.getElementById('format-mp3');
@@ -390,11 +392,82 @@
   formatMp3Btn.addEventListener('click', () => setFormat('mp3'));
   formatMp4Btn.addEventListener('click', () => setFormat('mp4'));
 
+  function normalizeRangeInputs() {
+    if (!state.duration || state.duration <= 1) return;
+    const dur = state.duration;
+    let s = parseClock(startInput.value);
+    let e = parseClock(endInput.value);
+    if (s === null || s < 0) s = 0;
+    if (s > dur - 1) s = dur - 1;
+    if (e === null || e > dur) e = dur;
+    if (e <= s) e = Math.min(dur, s + 1);
+    startInput.value = formatClock(s);
+    endInput.value = formatClock(e);
+    sliderStart.value = String(s);
+    sliderEnd.value = String(e);
+    updateSliderVisual();
+    updateTotalDuration();
+  }
+
+  function updateStepperButtons() {
+    const val = parseInt(repeatInput.value, 10) || 1;
+    repeatMinusBtn.disabled = val <= 1;
+    repeatPlusBtn.disabled = val >= 500;
+  }
+
+  function setRepeatValue(val) {
+    const clamped = Math.max(1, Math.min(500, Math.round(val)));
+    repeatInput.value = String(clamped);
+    updateStepperButtons();
+    updateTotalDuration();
+  }
+
+  function attachStepper(btn, delta) {
+    let holdTimeout = null;
+    let holdInterval = null;
+    const stop = () => {
+      if (holdTimeout) { clearTimeout(holdTimeout); holdTimeout = null; }
+      if (holdInterval) { clearInterval(holdInterval); holdInterval = null; }
+    };
+    const step = () => {
+      if (state.busy || btn.disabled) { stop(); return; }
+      const cur = parseInt(repeatInput.value, 10) || 1;
+      setRepeatValue(cur + delta);
+    };
+    btn.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      step();
+      stop();
+      holdTimeout = setTimeout(() => {
+        holdInterval = setInterval(step, 85);
+      }, 420);
+    });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach((evt) => {
+      btn.addEventListener(evt, stop);
+    });
+    btn.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        step();
+      }
+    });
+  }
+
   startInput.addEventListener('input', () => {
     const sec = parseClock(startInput.value);
-    if (sec !== null && state.duration) {
-      const clamped = Math.max(0, Math.min(sec, Number(sliderEnd.value) - 1));
-      sliderStart.value = String(clamped);
+    if (sec !== null && state.duration && state.duration > 1) {
+      const maxStart = state.duration - 1;
+      const clampedStart = Math.max(0, Math.min(sec, maxStart));
+      if (sec > maxStart) {
+        startInput.value = formatClock(clampedStart);
+      }
+      const curEnd = Math.max(clampedStart + 1, Math.min(state.duration, Number(sliderEnd.value) || state.duration));
+      sliderStart.value = String(clampedStart);
+      sliderEnd.value = String(curEnd);
+      const parsedEnd = parseClock(endInput.value);
+      if (parsedEnd !== null && parsedEnd <= clampedStart) {
+        endInput.value = formatClock(curEnd);
+      }
       updateSliderVisual();
     }
     updateTotalDuration();
@@ -402,13 +475,21 @@
 
   endInput.addEventListener('input', () => {
     const sec = parseClock(endInput.value);
-    if (sec !== null && state.duration) {
-      const clamped = Math.min(state.duration, Math.max(sec, Number(sliderStart.value) + 1));
-      sliderEnd.value = String(clamped);
+    if (sec !== null && state.duration && state.duration > 1) {
+      const clampedEnd = Math.max(1, Math.min(sec, state.duration));
+      if (sec > state.duration) {
+        endInput.value = formatClock(clampedEnd);
+      }
+      const curStart = Math.min(clampedEnd - 1, Math.max(0, Number(sliderStart.value) || 0));
+      sliderStart.value = String(curStart);
+      sliderEnd.value = String(clampedEnd);
       updateSliderVisual();
     }
     updateTotalDuration();
   });
+
+  startInput.addEventListener('blur', normalizeRangeInputs);
+  endInput.addEventListener('blur', normalizeRangeInputs);
 
   sliderStart.addEventListener('input', () => {
     let s = Number(sliderStart.value);
@@ -434,12 +515,29 @@
     updateTotalDuration();
   });
 
-  repeatInput.addEventListener('input', updateTotalDuration);
+  repeatInput.addEventListener('input', () => {
+    const val = parseInt(repeatInput.value, 10);
+    if (Number.isFinite(val) && val > 500) {
+      repeatInput.value = '500';
+    }
+    updateStepperButtons();
+    updateTotalDuration();
+  });
+
+  repeatInput.addEventListener('blur', () => {
+    const val = parseInt(repeatInput.value, 10);
+    setRepeatValue(Number.isFinite(val) ? val : 1);
+  });
+
+  attachStepper(repeatMinusBtn, -1);
+  attachStepper(repeatPlusBtn, 1);
+  updateStepperButtons();
 
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (state.busy) return;
     clearStatus();
+    if (state.mode === 'range') normalizeRangeInputs();
 
     if (!state.file) {
       setError('Önce 2. adımdan bir ses veya video dosyası seç.');

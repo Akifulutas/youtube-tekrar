@@ -186,8 +186,23 @@ class MainActivity : ComponentActivity() {
             val start = TimeUtils.parseClock(binding.startInput.text?.toString())
             val dur = videoDurationSec
             if (start != null && dur != null && dur > 1L) {
+                val maxStart = (dur - 1L).coerceAtLeast(0L)
+                var clampedStart = start.coerceIn(0L, maxStart)
+                if (start > maxStart) {
+                    suppressRangeCallbacks = true
+                    val formatted = TimeUtils.formatClock(clampedStart)
+                    binding.startInput.setText(formatted)
+                    binding.startInput.setSelection(formatted.length)
+                    suppressRangeCallbacks = false
+                }
+                val currentEnd = binding.rangeSlider.getEndSec().coerceIn(clampedStart + 1L, dur)
                 suppressRangeCallbacks = true
-                binding.rangeSlider.setRange(start, binding.rangeSlider.getEndSec())
+                binding.rangeSlider.setRange(clampedStart, currentEnd)
+                if (currentEnd != (TimeUtils.parseClock(binding.endInput.text?.toString()) ?: currentEnd) &&
+                    (TimeUtils.parseClock(binding.endInput.text?.toString()) ?: currentEnd) <= clampedStart
+                ) {
+                    binding.endInput.setText(TimeUtils.formatClock(currentEnd))
+                }
                 suppressRangeCallbacks = false
             }
             updateTotalDuration()
@@ -198,12 +213,27 @@ class MainActivity : ComponentActivity() {
             val end = TimeUtils.parseClock(binding.endInput.text?.toString())
             val dur = videoDurationSec
             if (end != null && dur != null && dur > 1L) {
+                var clampedEnd = end.coerceIn(1L, dur)
+                if (end > dur) {
+                    suppressRangeCallbacks = true
+                    val formatted = TimeUtils.formatClock(clampedEnd)
+                    binding.endInput.setText(formatted)
+                    binding.endInput.setSelection(formatted.length)
+                    suppressRangeCallbacks = false
+                }
+                val currentStart = binding.rangeSlider.getStartSec().coerceAtMost((clampedEnd - 1L).coerceAtLeast(0L))
                 suppressRangeCallbacks = true
-                binding.rangeSlider.setRange(binding.rangeSlider.getStartSec(), end)
+                binding.rangeSlider.setRange(currentStart, clampedEnd)
                 suppressRangeCallbacks = false
             }
             updateTotalDuration()
         })
+
+        val normalizeRangeOnBlur = View.OnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) normalizeRangeInputs()
+        }
+        binding.startInput.onFocusChangeListener = normalizeRangeOnBlur
+        binding.endInput.onFocusChangeListener = normalizeRangeOnBlur
 
         binding.rangeSlider.onRangeChanged = { s, e, fromUser ->
             if (fromUser && !suppressRangeCallbacks) {
@@ -216,8 +246,29 @@ class MainActivity : ComponentActivity() {
         }
 
         binding.repeatInput.addTextChangedListener(simpleWatcher {
+            if (suppressRangeCallbacks) return@simpleWatcher
+            val raw = binding.repeatInput.text?.toString()?.trim().orEmpty()
+            val num = raw.toIntOrNull()
+            if (num != null && num > 500) {
+                suppressRangeCallbacks = true
+                binding.repeatInput.setText("500")
+                binding.repeatInput.setSelection(3)
+                suppressRangeCallbacks = false
+            }
+            updateStepperButtonsState()
             updateTotalDuration()
         })
+
+        binding.repeatInput.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) {
+                val clamped = (binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1).coerceIn(1, 500)
+                setRepeatValue(clamped)
+            }
+        }
+
+        setupRepeatStepper(binding.repeatMinusBtn, delta = -1)
+        setupRepeatStepper(binding.repeatPlusBtn, delta = +1)
+        updateStepperButtonsState()
 
         // Crisp 120fps micro-scale tactile press feedback on primary button
         binding.downloadBtn.setOnTouchListener { v, ev ->
@@ -235,8 +286,81 @@ class MainActivity : ComponentActivity() {
 
         binding.downloadBtn.setOnClickListener {
             if (DownloadForegroundService.state.value is JobState.Running) return@setOnClickListener
+            normalizeRangeInputs()
             validateAndLaunchDownload()
         }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupRepeatStepper(button: View, delta: Int) {
+        var holdJob: Job? = null
+        button.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().scaleX(0.90f).scaleY(0.90f).setDuration(65L).setInterpolator(easeOut).start()
+                    adjustRepeat(delta)
+                    holdJob?.cancel()
+                    holdJob = lifecycleScope.launch {
+                        delay(420L)
+                        while (true) {
+                            adjustRepeat(delta)
+                            delay(85L)
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    holdJob?.cancel()
+                    holdJob = null
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(95L).setInterpolator(easeOut).start()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun adjustRepeat(delta: Int) {
+        val current = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1
+        val next = (current + delta).coerceIn(1, 500)
+        if (next != current) {
+            setRepeatValue(next)
+        }
+    }
+
+    private fun setRepeatValue(value: Int) {
+        val clamped = value.coerceIn(1, 500)
+        suppressRangeCallbacks = true
+        val str = clamped.toString()
+        binding.repeatInput.setText(str)
+        binding.repeatInput.setSelection(str.length)
+        suppressRangeCallbacks = false
+        updateStepperButtonsState()
+        updateTotalDuration()
+    }
+
+    private fun updateStepperButtonsState() {
+        val current = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1
+        val canDec = current > 1
+        val canInc = current < 500
+        binding.repeatMinusBtn.isEnabled = canDec
+        binding.repeatMinusBtn.alpha = if (canDec) 1f else 0.32f
+        binding.repeatPlusBtn.isEnabled = canInc
+        binding.repeatPlusBtn.alpha = if (canInc) 1f else 0.32f
+    }
+
+    private fun normalizeRangeInputs() {
+        val dur = videoDurationSec ?: return
+        if (dur <= 1L) return
+        val s = TimeUtils.parseClock(binding.startInput.text?.toString())
+        val e = TimeUtils.parseClock(binding.endInput.text?.toString())
+        val (clampedS, clampedE) = TimeUtils.clampRange(s, e, dur)
+        suppressRangeCallbacks = true
+        binding.startInput.setText(TimeUtils.formatClock(clampedS))
+        binding.endInput.setText(TimeUtils.formatClock(clampedE))
+        binding.rangeSlider.setRange(clampedS, clampedE)
+        suppressRangeCallbacks = false
+        updateTotalDuration()
     }
 
     private fun simpleWatcher(onAfter: () -> Unit): TextWatcher = object : TextWatcher {

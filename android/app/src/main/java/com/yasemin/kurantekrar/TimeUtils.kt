@@ -8,14 +8,27 @@ import kotlin.math.roundToLong
 object TimeUtils {
 
     private val URL_REGEX = Regex(
-        """https?://(?:www\.|m\.|music\.)?(?:youtube\.com/[^\s]+|youtu\.be/[^\s]+)""",
+        """(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com/[^\s]+|youtu\.be/[^\s]+)""",
         RegexOption.IGNORE_CASE
     )
 
     fun extractYoutubeUrl(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         val match = URL_REGEX.find(raw.trim()) ?: return null
-        return match.value.trimEnd('.', ',', ')', ']', '"', '\'')
+        val cleaned = match.value.trimEnd('.', ',', ')', ']', '"', '\'')
+        return if (cleaned.startsWith("http://", true) || cleaned.startsWith("https://", true)) {
+            cleaned
+        } else {
+            "https://$cleaned"
+        }
+    }
+
+    fun clampRange(startSec: Long?, endSec: Long?, durationSec: Long): Pair<Long, Long> {
+        val dur = max(1L, durationSec)
+        val s = (startSec ?: 0L).coerceIn(0L, max(0L, dur - 1L))
+        val minEnd = if (dur > 1L) s + 1L else dur
+        val e = (endSec ?: dur).coerceIn(minEnd, dur)
+        return s to e
     }
 
     fun formatClock(totalSeconds: Long): String {

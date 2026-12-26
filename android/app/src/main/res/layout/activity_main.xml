@@ -299,22 +299,34 @@
                 android:orientation="horizontal">
 
                 <LinearLayout
-                    android:layout_width="0dp"
+                    android:layout_width="wrap_content"
                     android:layout_height="match_parent"
-                    android:layout_weight="0.40"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingStart="14dp"
-                    android:paddingEnd="10dp">
+                    android:paddingHorizontal="8dp">
+
+                    <TextView
+                        android:id="@+id/repeatMinusBtn"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
+                        android:background="@drawable/bg_pill"
+                        android:clickable="true"
+                        android:contentDescription="Tekrarı azalt"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="−"
+                        android:textColor="@color/ink"
+                        android:textSize="18sp"
+                        android:textStyle="bold" />
 
                     <EditText
                         android:id="@+id/repeatInput"
-                        android:layout_width="0dp"
+                        android:layout_width="42dp"
                         android:layout_height="match_parent"
-                        android:layout_weight="1"
                         android:autofillHints=""
                         android:background="@null"
                         android:fontFamily="monospace"
+                        android:gravity="center"
                         android:inputType="number"
                         android:maxLength="3"
                         android:maxLines="1"
@@ -325,12 +337,18 @@
                         android:textStyle="bold" />
 
                     <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="4dp"
-                        android:text="@string/unit_repeats"
-                        android:textColor="@color/ink_muted"
-                        android:textSize="13sp" />
+                        android:id="@+id/repeatPlusBtn"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
+                        android:background="@drawable/bg_pill"
+                        android:clickable="true"
+                        android:contentDescription="Tekrarı artır"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="+"
+                        android:textColor="@color/ink"
+                        android:textSize="18sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <View
@@ -342,7 +360,7 @@
                     android:id="@+id/totalDurationText"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
-                    android:layout_weight="0.60"
+                    android:layout_weight="1"
                     android:ellipsize="end"
                     android:fontFamily="monospace"
                     android:gravity="center_vertical|end"

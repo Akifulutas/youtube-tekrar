@@ -226,6 +226,14 @@ object MediaEngine {
             }
             checkCanceled()
 
+            if (isRange && totalVideoDur != null && totalVideoDur > 0L) {
+                if (startSec < 0L || startSec >= totalVideoDur || endSec > totalVideoDur || endSec <= startSec) {
+                    throw IllegalArgumentException(
+                        "Dakika aralığı video süresini (${TimeUtils.formatClock(totalVideoDur)}) aşamaz."
+                    )
+                }
+            }
+
             val clipDurationSec = if (isRange) {
                 (endSec - startSec).coerceAtLeast(1L)
             } else {

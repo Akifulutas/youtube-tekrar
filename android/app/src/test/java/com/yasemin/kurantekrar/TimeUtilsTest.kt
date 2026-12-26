@@ -39,6 +39,10 @@ class TimeUtilsTest {
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             TimeUtils.extractYoutubeUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         )
+        assertEquals(
+            "https://youtu.be/abc123XYZ",
+            TimeUtils.extractYoutubeUrl("youtu.be/abc123XYZ")
+        )
         assertNull(TimeUtils.extractYoutubeUrl("merhaba dünya"))
 
         assertEquals(
@@ -49,5 +53,9 @@ class TimeUtilsTest {
             "kuran-3x.mp4",
             TimeUtils.sanitizeFilename("!!!", 3, "mp4")
         )
+
+        assertEquals(0L to 1899L, TimeUtils.clampRange(-10L, 9999L, 1899L))
+        assertEquals(1898L to 1899L, TimeUtils.clampRange(5000L, 9999L, 1899L))
+        assertEquals(300L to 301L, TimeUtils.clampRange(300L, 120L, 1899L))
     }
 }
