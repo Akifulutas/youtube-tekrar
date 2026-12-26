@@ -1,9 +1,21 @@
-import java.io.File
+import java.util.Properties
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Signing data stays out of git: android/keystore.properties (see README) or KURAN_* environment variables
+val keystoreProps = Properties().apply {
+    rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+fun signing(key: String, env: String): String? = keystoreProps.getProperty(key) ?: System.getenv(env)
+
+val releaseKeystore = rootProject.file(
+    signing("storeFile", "KURAN_KEYSTORE_PATH")
+        ?: "${System.getProperty("user.home")}/.android/kurantekrar-release.jks"
+)
+val releasePassword = signing("storePassword", "KURAN_KEYSTORE_PASS")
 
 android {
     namespace = "com.yasemin.kurantekrar"
@@ -13,13 +25,11 @@ android {
         applicationId = "com.yasemin.kurantekrar"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.0.2"
+        versionCode = 6
+        versionName = "2.1.0"
 
         // Strip 80+ unused locale resource tables from dependencies
         resourceConfigurations += listOf("tr")
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     splits {
@@ -32,15 +42,12 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            val keystorePath = System.getenv("KURAN_KEYSTORE_PATH")
-                ?: "${System.getProperty("user.home")}/.android/kurantekrar-release.jks"
-            val ksFile = File(keystorePath)
-            if (ksFile.exists()) {
-                storeFile = ksFile
-                storePassword = System.getenv("KURAN_KEYSTORE_PASS") ?: "kurantekrar2026"
-                keyAlias = System.getenv("KURAN_KEY_ALIAS") ?: "kurantekrar"
-                keyPassword = System.getenv("KURAN_KEY_PASS") ?: "kurantekrar2026"
+        if (releaseKeystore.exists() && releasePassword != null) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = releasePassword
+                keyAlias = signing("keyAlias", "KURAN_KEY_ALIAS") ?: "kurantekrar"
+                keyPassword = signing("keyPassword", "KURAN_KEY_PASS") ?: releasePassword
             }
         }
     }
@@ -54,12 +61,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val relConfig = signingConfigs.findByName("release")
-            signingConfig = if (relConfig?.storeFile?.exists() == true) {
-                relConfig
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            // Without the key the APK stays unsigned and cannot be installed. It must never fall back to
+            // the debug key: such an APK looks fine but does not update the installed app.
+            signingConfig = signingConfigs.findByName("release")
         }
         debug {
             isMinifyEnabled = false
@@ -120,4 +124,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

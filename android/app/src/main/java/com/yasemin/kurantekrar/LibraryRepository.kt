@@ -8,12 +8,15 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.AtomicFile
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.util.UUID
 
 data class LibraryItem(
@@ -41,61 +44,48 @@ object LibraryRepository {
     private val _items = MutableStateFlow<List<LibraryItem>>(emptyList())
     val items: StateFlow<List<LibraryItem>> = _items
 
-    fun loadFast(context: Context): List<LibraryItem> {
-        val appContext = context.applicationContext
-        val loaded = synchronized(lock) {
-            readStoreLocked(appContext).sortedByDescending { it.createdAtMs }
-        }
-        _items.value = loaded
-        return loaded
+    fun loadFast(context: Context) {
+        val app = context.applicationContext
+        _items.value = synchronized(lock) { readStoreLocked(app) }.sortedByDescending { it.createdAtMs }
     }
 
-    fun syncWithDeviceStorage(context: Context): List<LibraryItem> {
-        val appContext = context.applicationContext
-        val existing = synchronized(lock) { readStoreLocked(appContext) }
-        val byUri = LinkedHashMap<String, LibraryItem>()
+    /** Slow; call from a worker thread. Drops entries whose file is gone and adds files it finds. */
+    fun syncWithDeviceStorage(context: Context) {
+        val app = context.applicationContext
+        val before = synchronized(lock) { readStoreLocked(app) }
+        val known = before.associateBy { it.uriString }
+        val found = scanDownloadsFolder(app).associateBy { it.uriString }
 
-        // Keep existing items whose files still exist on device
-        for (item in existing) {
-            if (isUriAccessible(appContext, item.uriString)) {
-                val fixedDur = if (item.durationSec > 0L) {
-                    item.durationSec
-                } else {
-                    probeDurationSec(appContext, Uri.parse(item.uriString))
-                }
-                byUri[item.uriString] = if (fixedDur != item.durationSec) {
-                    item.copy(durationSec = fixedDur)
-                } else {
-                    item
-                }
+        val scanned = (before.filter { it.uriString in found || isUriAccessible(app, it.uriString) } +
+            found.values.filter { it.uriString !in known }).map { item ->
+            if (item.durationSec > 0L) item else item.copy(durationSec = probeDurationSec(app, Uri.parse(item.uriString)))
+        }
+
+        _items.value = synchronized(lock) {
+            val now = readStoreLocked(app)
+            mergeScan(before, scanned, now).also { if (it != now) writeStoreLocked(app, it) }
+        }
+    }
+
+    /** Applies a finished scan to the live list; anything the user did while it ran wins. */
+    internal fun mergeScan(
+        before: List<LibraryItem>,
+        scanned: List<LibraryItem>,
+        now: List<LibraryItem>
+    ): List<LibraryItem> {
+        val beforeUris = before.mapTo(HashSet()) { it.uriString }
+        val nowUris = now.mapTo(HashSet()) { it.uriString }
+        val scannedByUri = scanned.associateBy { it.uriString }
+        val kept = now.mapNotNull { item ->
+            val scan = scannedByUri[item.uriString]
+            when {
+                scan != null -> if (item.durationSec > 0L) item else item.copy(durationSec = scan.durationSec)
+                item.uriString in beforeUris -> null // its file is gone
+                else -> item // added while the scan ran
             }
         }
-
-        // Auto-discover any previously generated files in Downloads/Kuran Tekrar
-        val discovered = scanDownloadsFolder(appContext)
-        for (cand in discovered) {
-            if (!byUri.containsKey(cand.uriString)) {
-                val dur = probeDurationSec(appContext, Uri.parse(cand.uriString))
-                byUri[cand.uriString] = cand.copy(durationSec = dur)
-            }
-        }
-
-        val sorted = byUri.values.sortedByDescending { it.createdAtMs }
-        val merged = synchronized(lock) {
-            // The scan above is slow: keep names and positions the user changed in the meantime
-            val latest = readStoreLocked(appContext).associateBy { it.uriString }
-            sorted.map { item ->
-                latest[item.uriString]?.let {
-                    item.copy(
-                        title = it.title,
-                        displayName = it.displayName,
-                        lastPositionMs = it.lastPositionMs
-                    )
-                } ?: item
-            }.also { writeStoreLocked(appContext, it) }
-        }
-        _items.value = merged
-        return merged
+        val discovered = scanned.filter { it.uriString !in nowUris && it.uriString !in beforeUris }
+        return (kept + discovered).sortedByDescending { it.createdAtMs }
     }
 
     fun recordGeneratedItem(
@@ -425,26 +415,31 @@ object LibraryRepository {
         }
     }
 
+    private var cache: List<LibraryItem>? = null
+
+    private fun storeFile(context: Context) = AtomicFile(File(context.filesDir, STORE_FILENAME))
+
     private fun readStoreLocked(context: Context): List<LibraryItem> {
-        val file = File(context.filesDir, STORE_FILENAME)
-        if (!file.exists()) return emptyList()
-        return try {
-            parseItems(file.readText(Charsets.UTF_8))
-        } catch (_: Throwable) {
+        cache?.let { return it }
+        val loaded = try {
+            parseItems(storeFile(context).readFully().toString(Charsets.UTF_8))
+        } catch (_: IOException) {
             emptyList()
         }
+        cache = loaded
+        return loaded
     }
 
     private fun writeStoreLocked(context: Context, list: List<LibraryItem>) {
+        cache = list
+        val file = storeFile(context)
+        var out: FileOutputStream? = null
         try {
-            val file = File(context.filesDir, STORE_FILENAME)
-            val tmp = File(context.filesDir, "$STORE_FILENAME.tmp")
-            tmp.writeText(serializeItems(list), Charsets.UTF_8)
-            if (!tmp.renameTo(file)) {
-                file.writeText(serializeItems(list), Charsets.UTF_8)
-                tmp.delete()
-            }
-        } catch (_: Throwable) {
+            out = file.startWrite()
+            out.write(serializeItems(list).toByteArray(Charsets.UTF_8))
+            file.finishWrite(out)
+        } catch (_: IOException) {
+            file.failWrite(out)
         }
     }
 }

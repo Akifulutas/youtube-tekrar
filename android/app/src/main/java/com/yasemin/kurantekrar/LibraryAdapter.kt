@@ -90,7 +90,7 @@ class LibraryAdapter(
             metaParts.add("${item.repeats}x")
         }
         if (!isActive && item.lastPositionMs > 5_000L) {
-            metaParts.add("${TimeUtils.formatClock(item.lastPositionMs / 1000L)}'den devam")
+            metaParts.add("▸ ${TimeUtils.formatClock(item.lastPositionMs / 1000L)}")
         }
         binding.libMetaText.text = metaParts.joinToString(" · ")
 

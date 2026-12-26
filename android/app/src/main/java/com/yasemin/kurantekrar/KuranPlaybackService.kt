@@ -2,10 +2,13 @@ package com.yasemin.kurantekrar
 
 import android.app.PendingIntent
 import android.content.Intent
-import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -19,7 +22,17 @@ class KuranPlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
 
+    /** Keeps the resume point fresh, so hours of listening survive the system killing the app. */
+    private val savePositionTask = object : Runnable {
+        override fun run() {
+            mediaSession?.player?.let { persistCurrentPosition(it) }
+            handler.postDelayed(this, SAVE_INTERVAL_MS)
+        }
+    }
+
+    @OptIn(UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
 
@@ -38,18 +51,27 @@ class KuranPlaybackService : MediaSessionService() {
 
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (!isPlaying) {
+                handler.removeCallbacks(savePositionTask)
+                if (isPlaying) {
+                    handler.postDelayed(savePositionTask, SAVE_INTERVAL_MS)
+                } else {
                     persistCurrentPosition(player)
                 }
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                // Moving to another recording: a finished one starts over, a skipped one keeps its place
+                if (oldPosition.mediaItemIndex == newPosition.mediaItemIndex) return
+                val finished = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+                savePosition(oldPosition.mediaItem?.mediaId, if (finished) 0L else oldPosition.positionMs)
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) {
-                    val uri = player.currentMediaItem?.mediaId ?: return
-                    ioExecutor.execute {
-                        LibraryRepository.updateLastPosition(applicationContext, uri, 0L)
-                    }
-                }
+                if (playbackState == Player.STATE_ENDED) savePosition(player.currentMediaItem?.mediaId, 0L)
             }
         })
 
@@ -57,12 +79,9 @@ class KuranPlaybackService : MediaSessionService() {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_OPEN_PLAYER, true)
         }
-        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
-        val sessionActivity = PendingIntent.getActivity(this, 1099, openPlayerIntent, piFlags)
+        val sessionActivity = PendingIntent.getActivity(
+            this, 1099, openPlayerIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
 
         mediaSession = MediaSession.Builder(this, player)
             .setSessionActivity(sessionActivity)
@@ -83,6 +102,7 @@ class KuranPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(savePositionTask)
         mediaSession?.run {
             persistCurrentPosition(player)
             player.release()
@@ -94,18 +114,18 @@ class KuranPlaybackService : MediaSessionService() {
     }
 
     private fun persistCurrentPosition(player: Player) {
-        val uri = player.currentMediaItem?.mediaId ?: return
-        val dur = player.duration
         val pos = player.currentPosition
-        if (pos > 0L) {
-            val savePos = if (dur > 0L && dur - pos < 5_000L) 0L else pos
-            ioExecutor.execute {
-                LibraryRepository.updateLastPosition(applicationContext, uri, savePos)
-            }
-        }
+        val nearEnd = player.duration > 0L && player.duration - pos < 5_000L
+        if (pos > 0L) savePosition(player.currentMediaItem?.mediaId, if (nearEnd) 0L else pos)
+    }
+
+    private fun savePosition(uri: String?, positionMs: Long) {
+        if (uri == null || ioExecutor.isShutdown) return
+        ioExecutor.execute { LibraryRepository.updateLastPosition(applicationContext, uri, positionMs) }
     }
 
     companion object {
         const val EXTRA_OPEN_PLAYER = "extra_open_player"
+        private const val SAVE_INTERVAL_MS = 15_000L
     }
 }

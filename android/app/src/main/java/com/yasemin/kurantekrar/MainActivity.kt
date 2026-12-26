@@ -14,7 +14,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
-import android.os.Process
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
@@ -50,12 +49,13 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.yasemin.kurantekrar.databinding.ActivityMainBinding
 import com.yasemin.kurantekrar.databinding.ItemVideoSourceBinding
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runInterruptible
 import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var pendingPlayRequest: Pair<LibraryItem, Boolean>? = null
+    private var isOnScreen = false
     private var isPlayerOverlayOpen = false
     private var isUserSeeking = false
     private var progressLoopJob: Job? = null
@@ -114,6 +115,14 @@ class MainActivity : ComponentActivity() {
             attachVideoSurfaceIfNeeded()
         }
 
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            updateProgressViews()
+        }
+
         override fun onRepeatModeChanged(repeatMode: Int) {
             syncLoopPill()
         }
@@ -148,19 +157,24 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
         updateTotalDuration()
 
-        // Defer non-critical background prep until AFTER the first frame finishes drawing (instant cold start)
+        // The list comes from a small local file: show it right away
+        lifecycleScope.launch(Dispatchers.IO) { LibraryRepository.loadFast(applicationContext) }
+
+        // Everything heavier waits until the first frame is on screen
         Looper.myQueue().addIdleHandler {
             ensureMediaControllerConnected()
             lifecycleScope.launch(Dispatchers.IO) {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                 try {
-                    LibraryRepository.loadFast(applicationContext)
-                    LibraryRepository.syncWithDeviceStorage(applicationContext)
+                    if (DownloadForegroundService.state.value !is JobState.Running) {
+                        MediaEngine.cleanupStaleWorkDirs(applicationContext)
+                    }
+                    MediaEngine.warmUpBinariesOnly(applicationContext)
                 } catch (_: Throwable) {
                 }
+            }
+            lifecycleScope.launch(Dispatchers.IO) {
                 try {
-                    MediaEngine.cleanupStaleWorkDirs(applicationContext)
-                    MediaEngine.warmUpBinariesOnly(applicationContext)
+                    LibraryRepository.syncWithDeviceStorage(applicationContext)
                 } catch (_: Throwable) {
                 }
             }
@@ -170,12 +184,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        isOnScreen = true
         ensureMediaControllerConnected()
         attachVideoSurfaceIfNeeded()
-        startProgressLoop()
+        syncPlayerUi()
     }
 
     override fun onStop() {
+        isOnScreen = false
         stopProgressLoop()
         // Detach video surface cleanly when screen turns off / app goes to background —
         // ExoPlayer inside KuranPlaybackService keeps playing audio uninterrupted!
@@ -650,6 +666,7 @@ class MainActivity : ComponentActivity() {
         val activeMedia = controller?.currentMediaItem
         val hasMedia = activeMedia != null && controller.playbackState != Player.STATE_IDLE
         val isPlaying = controller?.isPlaying == true
+        if (isPlaying && isOnScreen) startProgressLoop() else stopProgressLoop()
 
         libraryAdapter.updatePlaybackState(if (hasMedia) activeMedia?.mediaId else null, isPlaying)
 
@@ -1235,9 +1252,7 @@ class MainActivity : ComponentActivity() {
                     url = url,
                     isRange = isRange,
                     startSec = startSec,
-                    endSec = endSec,
-                    knownTitle = item.title,
-                    knownDurationSec = item.durationSec
+                    endSec = endSec
                 )
             )
         }
@@ -1278,8 +1293,6 @@ class MainActivity : ComponentActivity() {
             putExtra(DownloadForegroundService.EXTRA_IS_RANGES, sources.map { it.isRange }.toBooleanArray())
             putExtra(DownloadForegroundService.EXTRA_STARTS, sources.map { it.startSec }.toLongArray())
             putExtra(DownloadForegroundService.EXTRA_ENDS, sources.map { it.endSec }.toLongArray())
-            putExtra(DownloadForegroundService.EXTRA_TITLES, sources.map { it.knownTitle ?: "" }.toTypedArray())
-            putExtra(DownloadForegroundService.EXTRA_DURATIONS, sources.map { it.knownDurationSec ?: -1L }.toLongArray())
             putExtra(DownloadForegroundService.EXTRA_REPEATS, repeats)
             putExtra(DownloadForegroundService.EXTRA_FORMAT, format)
         }
@@ -1303,13 +1316,7 @@ class MainActivity : ComponentActivity() {
             val pct = st.progressPct.coerceIn(0, 100)
             binding.libraryProgressPct.text = if (st.progressPct < 0) "" else "%$pct"
             binding.libraryProgressBar.isIndeterminate = st.progressPct < 0
-            if (st.progressPct >= 0) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    binding.libraryProgressBar.setProgress(pct, true)
-                } else {
-                    binding.libraryProgressBar.progress = pct
-                }
-            }
+            if (st.progressPct >= 0) binding.libraryProgressBar.setProgress(pct, true)
             binding.libraryProgressBanner.visibility = View.VISIBLE
         } else {
             binding.libraryProgressBanner.visibility = View.GONE
@@ -1339,13 +1346,7 @@ class MainActivity : ComponentActivity() {
                 val pct = st.progressPct.coerceIn(0, 100)
                 binding.downloadProgressPct.text = if (st.progressPct < 0) "" else "%$pct"
                 binding.downloadProgressBar.isIndeterminate = st.progressPct < 0
-                if (st.progressPct >= 0) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        binding.downloadProgressBar.setProgress(pct, true)
-                    } else {
-                        binding.downloadProgressBar.progress = pct
-                    }
-                }
+                if (st.progressPct >= 0) binding.downloadProgressBar.setProgress(pct, true)
 
                 binding.statusRow.visibility = View.VISIBLE
                 binding.statusText.visibility = View.GONE
@@ -1446,7 +1447,6 @@ class MainActivity : ComponentActivity() {
     private inner class VideoItemController(val itemBinding: ItemVideoSourceBinding) {
         var itemMode: String = "full"
             private set
-        var title: String? = null
         var durationSec: Long? = null
         private var lastUrl: String? = null
         private var itemFetchJob: Job? = null
@@ -1484,7 +1484,6 @@ class MainActivity : ComponentActivity() {
                     } else {
                         itemFetchJob?.cancel()
                         lastUrl = null
-                        title = null
                         durationSec = null
                         hideSmooth(itemBinding.itemMetaRow)
                         itemBinding.itemRangeSlider.visibility = View.GONE
@@ -1609,7 +1608,6 @@ class MainActivity : ComponentActivity() {
         fun clearContent() {
             itemFetchJob?.cancel()
             lastUrl = null
-            title = null
             durationSec = null
             suppress = true
             itemBinding.itemUrlInput.setText("")
@@ -1694,19 +1692,19 @@ class MainActivity : ComponentActivity() {
             itemFetchJob = lifecycleScope.launch {
                 delay(320L)
                 try {
-                    val meta = withContext(Dispatchers.IO) {
+                    // Interruptible: a changed or removed link stops its yt-dlp instead of slowing the next one
+                    val meta = runInterruptible(Dispatchers.IO) {
                         MediaEngine.fetchInfo(applicationContext, url)
                     }
                     if (lastUrl != url) return@launch
-                    title = meta.title.ifEmpty { null }
                     durationSec = meta.durationSec
                     itemBinding.itemTitleText.text = meta.title.ifEmpty { "YouTube videosu" }
                     itemBinding.itemDurationText.text = meta.durationSec?.let { TimeUtils.formatClock(it) } ?: "—"
                     showSmooth(itemBinding.itemMetaRow)
                     meta.durationSec?.let { syncItemSlider(it) }
                     updateTotalDuration()
-                } catch (_: Throwable) {
-                    if (lastUrl != url) return@launch
+                } catch (e: Throwable) {
+                    if (lastUrl != url || e is CancellationException) return@launch
                     hideSmooth(itemBinding.itemMetaRow)
                 }
             }

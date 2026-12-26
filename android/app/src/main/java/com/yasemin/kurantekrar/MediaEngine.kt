@@ -7,6 +7,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
@@ -15,15 +16,22 @@ import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
+import kotlin.math.min
 
 data class VideoMeta(
     val title: String,
@@ -34,9 +42,7 @@ data class VideoSourceSpec(
     val url: String,
     val isRange: Boolean,
     val startSec: Long,
-    val endSec: Long,
-    val knownTitle: String? = null,
-    val knownDurationSec: Long? = null
+    val endSec: Long
 )
 
 data class DownloadOutput(
@@ -49,17 +55,15 @@ data class DownloadOutput(
     val repeats: Int
 )
 
-private data class DownloadedSource(
-    val file: File,
-    val title: String?,
-    val durationSec: Long?,
-    val needsLocalTrim: Boolean
-)
+/** YouTube's answer for one link; [file] lets the download skip asking again. */
+private class CachedInfo(val meta: VideoMeta, val file: File) {
+    val createdMs = SystemClock.elapsedRealtime()
+}
 
 object MediaEngine {
     private const val PREFS = "kuran_tekrar_prefs"
     private const val KEY_BUNDLED_YTDLP_VER = "bundled_ytdlp_version"
-    private const val BUNDLED_YTDLP_VERSION = "2026.12.12"
+    private const val BUNDLED_YTDLP_VERSION = "2026.12.12-pyc"
 
     private val initLock = Any()
     private val updateLock = Any()
@@ -72,9 +76,15 @@ object MediaEngine {
     /** Give up on a yt-dlp run that prints nothing for this long, instead of waiting forever. */
     private const val YTDLP_STALL_MS = 90_000L
 
+    /** YouTube links expire after about six hours. */
+    private const val INFO_TTL_MS = 3L * 60L * 60L * 1000L
+
+    private val infoCache = ConcurrentHashMap<String, CachedInfo>()
+    private val infoLocks = ConcurrentHashMap<String, Any>()
+
     private val activeYtdlpProcessId = AtomicReference<String?>(null)
     private val activeYtdlpDir = AtomicReference<String?>(null)
-    private val activeFfmpegProcess = AtomicReference<java.lang.Process?>(null)
+    private val activeFfmpeg = ConcurrentHashMap.newKeySet<java.lang.Process>()
     private val canceled = AtomicBoolean(false)
 
     class UserCanceledException : Exception("İndirme iptal edildi.")
@@ -86,15 +96,7 @@ object MediaEngine {
     fun cancelCurrent() {
         canceled.set(true)
         killActiveYtdlp()
-        activeFfmpegProcess.getAndSet(null)?.let { proc ->
-            try {
-                proc.destroy()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && proc.isAlive) {
-                    proc.destroyForcibly()
-                }
-            } catch (_: Throwable) {
-            }
-        }
+        activeFfmpeg.forEach { it.destroy() }
     }
 
     /**
@@ -141,48 +143,39 @@ object MediaEngine {
         }
     }
 
+    /** Removes leftovers of an interrupted run. Must not be called while a download is running. */
     fun cleanupStaleWorkDirs(context: Context) {
-        val appContext = context.applicationContext
-        val workRoot = File(appContext.externalCacheDir ?: appContext.cacheDir, "work")
-        if (workRoot.exists() && workRoot.isDirectory) {
-            val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
-            workRoot.listFiles()?.forEach { dir ->
-                if (dir.lastModified() < cutoff) {
-                    dir.deleteRecursively()
-                }
-            }
+        val app = context.applicationContext
+        File(app.externalCacheDir ?: app.cacheDir, "work").listFiles()?.forEach { it.deleteRecursively() }
+        infoDir(app).listFiles()?.forEach { file ->
+            if (infoCache.values.none { it.file == file }) file.delete()
         }
     }
 
-    private fun ytdlpCacheDir(appContext: Context): File {
-        return File(appContext.cacheDir, "ytdlp-cache").apply {
-            if (!exists()) mkdirs()
-        }
-    }
+    private fun infoDir(app: Context) = File(app.cacheDir, "info").apply { mkdirs() }
 
-    /**
-     * Offline-only binary extraction run after first frame is idle (0 network wait).
-     * Automatically replaces stale pre-2026.12.12 yt-dlp binaries from earlier APK versions.
-     */
+    private fun ytdlpCacheDir(app: Context) = File(app.cacheDir, "ytdlp-cache").apply { mkdirs() }
+
+    /** Unpacks Python, yt-dlp and FFmpeg (no network) and replaces a yt-dlp left by an older APK. */
     fun warmUpBinariesOnly(context: Context) {
-        val appContext = context.applicationContext
-        if (!engineReady) {
-            synchronized(initLock) {
-                if (!engineReady) {
-                    val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    if (prefs.getString(KEY_BUNDLED_YTDLP_VER, null) != BUNDLED_YTDLP_VERSION) {
-                        val oldBin = File(
-                            File(appContext.noBackupFilesDir, YoutubeDL.baseName),
-                            "yt-dlp/yt-dlp"
-                        )
-                        if (oldBin.exists()) {
-                            oldBin.delete()
-                        }
-                    }
-                    YoutubeDL.getInstance().init(appContext)
-                    FFmpeg.getInstance().init(appContext)
-                    prefs.edit().putString(KEY_BUNDLED_YTDLP_VER, BUNDLED_YTDLP_VERSION).apply()
-                    engineReady = true
+        if (engineReady) return
+        val app = context.applicationContext
+        synchronized(initLock) {
+            if (engineReady) return
+            val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val isNewBundle = prefs.getString(KEY_BUNDLED_YTDLP_VER, null) != BUNDLED_YTDLP_VERSION
+            if (isNewBundle) {
+                File(app.noBackupFilesDir, "${YoutubeDL.baseName}/${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}").delete()
+            }
+            YoutubeDL.getInstance().init(app)
+            FFmpeg.getInstance().init(app)
+            prefs.edit().putString(KEY_BUNDLED_YTDLP_VER, BUNDLED_YTDLP_VERSION).apply()
+            engineReady = true
+            if (isNewBundle) {
+                // First Python start compiles its standard library: do it now, not on the first link
+                try {
+                    YoutubeDL.getInstance().execute(YoutubeDLRequest(emptyList()).addOption("--version"), null, null)
+                } catch (_: YoutubeDLException) {
                 }
             }
         }
@@ -207,19 +200,9 @@ object MediaEngine {
         synchronized(updateLock) {
             if (updatedOnErrorThisSession) return false
             onStatus?.invoke("İndirici güncelleniyor…")
-            val ok = try {
-                val st = YoutubeDL.getInstance().updateYoutubeDL(
-                    appContext,
-                    YoutubeDL.UpdateChannel.STABLE
-                )
-                st == YoutubeDL.UpdateStatus.DONE || st == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE
-            } catch (_: Throwable) {
+            val ok = listOf(YoutubeDL.UpdateChannel.STABLE, YoutubeDL.UpdateChannel.NIGHTLY).any { channel ->
                 try {
-                    val st = YoutubeDL.getInstance().updateYoutubeDL(
-                        appContext,
-                        YoutubeDL.UpdateChannel.NIGHTLY
-                    )
-                    st == YoutubeDL.UpdateStatus.DONE || st == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE
+                    YoutubeDL.getInstance().updateYoutubeDL(appContext, channel) != null
                 } catch (_: Throwable) {
                     false
                 }
@@ -229,43 +212,84 @@ object MediaEngine {
         }
     }
 
+    /**
+     * Runs [block] as is, then with other YouTube clients, then once more after updating yt-dlp.
+     * Throws the first error if nothing helps.
+     */
+    private fun <T> withFallbacks(
+        app: Context,
+        onStatus: (String) -> Unit = {},
+        block: (useAltClient: Boolean) -> T
+    ): T {
+        val firstError = try {
+            return block(false)
+        } catch (e: Throwable) {
+            if (e.isStop()) throw e
+            e
+        }
+        onStatus("Yeniden deneniyor…")
+        try {
+            return block(true)
+        } catch (e: Throwable) {
+            if (e.isStop()) throw e
+        }
+        if (!updateYtdlpOnError(app, onStatus)) throw firstError
+        return block(false)
+    }
+
+    private fun Throwable.isStop() = this is UserCanceledException || this is InterruptedException
+
+    private fun YoutubeDLRequest.addCommonOptions(app: Context, useAltClient: Boolean) = apply {
+        addOption("--no-playlist")
+        addOption("--no-warnings")
+        addOption("--force-ipv4")
+        addOption("--cache-dir", ytdlpCacheDir(app).absolutePath)
+        if (useAltClient) addOption("--extractor-args", "youtube:player_client=visionos,android_vr")
+    }
+
+    private fun freshInfo(url: String): CachedInfo? = infoCache[url]?.takeIf {
+        SystemClock.elapsedRealtime() - it.createdMs < INFO_TTL_MS && it.file.exists()
+    }
+
+    /**
+     * Title and length of a video. Asks YouTube once per link: a second caller waits for the first
+     * answer, and the download reuses it. Interrupting the thread stops yt-dlp.
+     */
     fun fetchInfo(context: Context, url: String): VideoMeta {
         // Child processes (yt-dlp, QuickJS, FFmpeg) inherit this; BACKGROUND would confine them to slow cores
         Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
-        val appContext = context.applicationContext
-        ensureInitialized(appContext)
-
-        fun queryOnce(useAltClient: Boolean): VideoMeta {
-            val req = YoutubeDLRequest(url)
-            req.addOption("--no-playlist")
-            req.addOption("--force-ipv4")
-            req.addOption("--socket-timeout", "18")
-            req.addOption("--no-warnings")
-            req.addOption("--cache-dir", ytdlpCacheDir(appContext).absolutePath)
-            if (useAltClient) {
-                req.addOption("--extractor-args", "youtube:player_client=visionos,android_vr")
-            }
-            val info = YoutubeDL.getInstance().getInfo(req)
-            val title = info.title?.trim().orEmpty()
-            val dur = info.duration.toLong().takeIf { it > 0L }
-            return VideoMeta(title = title, durationSec = dur)
-        }
-
-        return try {
-            queryOnce(useAltClient = false)
-        } catch (firstErr: Throwable) {
-            try {
-                queryOnce(useAltClient = true)
-            } catch (_: Throwable) {
-                if (updateYtdlpOnError(appContext)) {
-                    queryOnce(useAltClient = false)
-                } else {
-                    throw firstErr
-                }
-            }
+        val app = context.applicationContext
+        synchronized(infoLocks.getOrPut(url) { Any() }) {
+            freshInfo(url)?.let { return it.meta }
+            ensureInitialized(app)
+            val info = withFallbacks(app) { alt -> queryInfo(app, url, alt) }
+            infoCache.put(url, info)?.file?.delete()
+            return info.meta
         }
     }
 
+    private fun queryInfo(app: Context, url: String, useAltClient: Boolean): CachedInfo {
+        val base = File(infoDir(app), UUID.randomUUID().toString())
+        val req = YoutubeDLRequest(url)
+            .addCommonOptions(app, useAltClient)
+            .addOption("--socket-timeout", "18")
+            .addOption("--skip-download")
+            .addOption("--no-simulate")
+            .addOption("--write-info-json")
+            .addOption("-o", "infojson:${base.absolutePath}")
+            .addOption("--print", "%(.{title,duration})j")
+        val out = YoutubeDL.getInstance().execute(req, null, null).out
+        val json = JSONObject(out.substring(out.indexOf('{').coerceAtLeast(0)))
+        return CachedInfo(
+            meta = VideoMeta(
+                title = json.optString("title").trim(),
+                durationSec = json.optDouble("duration", 0.0).toLong().takeIf { it > 0L }
+            ),
+            file = File("${base.absolutePath}.info.json")
+        )
+    }
+
+    /** Blocking; call from a worker thread. Stops on [cancelCurrent] or when the thread is interrupted. */
     fun downloadMergeAndRepeat(
         context: Context,
         sources: List<VideoSourceSpec>,
@@ -273,517 +297,320 @@ object MediaEngine {
         format: String,
         onProgress: (String, Int) -> Unit
     ): DownloadOutput {
-        // Child processes (yt-dlp, QuickJS, FFmpeg) inherit this; BACKGROUND would confine them to slow cores
         Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
-        if (sources.isEmpty()) throw IllegalArgumentException("En az bir video seçmelisin.")
+        require(sources.isNotEmpty()) { "En az bir video seçmelisin." }
 
-        val appContext = context.applicationContext
+        val app = context.applicationContext
         resetCancel()
-        onProgress("Hazırlanıyor…", 2)
-        ensureInitialized(appContext) { msg -> onProgress(msg, 3) }
-        checkCanceled()
+        ensureInitialized(app) { onProgress(it, -1) }
 
-        val rootCache = appContext.externalCacheDir ?: appContext.cacheDir
-        val workDir = File(rootCache, "work/${UUID.randomUUID().toString().take(12)}")
-        if (!workDir.mkdirs() && !workDir.exists()) {
-            throw IOException("Geçici çalışma klasörü oluşturulamadı.")
-        }
+        val workDir = File(app.externalCacheDir ?: app.cacheDir, "work/${UUID.randomUUID()}")
+        if (!workDir.mkdirs()) throw IOException("Geçici çalışma klasörü oluşturulamadı.")
 
         val isMulti = sources.size > 1
-        val clipExt = if (format == "mp3") "mp3" else "mp4"
+        fun label(idx: Int) = if (isMulti) "Video ${idx + 1}/${sources.size} · " else ""
 
         try {
-            // Only fetch metadata before download when a range needs bounds validation and duration isn't cached yet
-            val resolvedTitles = MutableList(sources.size) { sources[it].knownTitle?.trim().orEmpty() }
-            val resolvedDurs = MutableList(sources.size) { sources[it].knownDurationSec }
+            // 1) Title and length; instant when the link was already looked up in the form
+            val metas = sources.mapIndexed { idx, src ->
+                checkCanceled()
+                onProgress("${label(idx)}YouTube'a bağlanılıyor…", -1)
+                val meta = try {
+                    fetchInfo(app, src.url)
+                } catch (e: Throwable) {
+                    throw if (e.isStop()) e else mapFriendlyError(e)
+                }
+                val dur = meta.durationSec
+                if (src.isRange && dur != null && (src.endSec > dur || src.startSec !in 0L until src.endSec)) {
+                    val what = if (isMulti) "Video ${idx + 1} aralığı" else "Dakika aralığı"
+                    throw IllegalArgumentException("$what video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
+                }
+                meta
+            }
+            val plannedSec = sources.indices.sumOf { sources[it].clipSec(metas[it].durationSec ?: 0L) }
+            val mp3 = Mp3Spec.forLength(plannedSec)
 
+            // 2) Download; a link used in several cards is downloaded once
+            val rawByUrl = HashMap<String, File>()
             sources.forEachIndexed { idx, src ->
-                checkCanceled()
-                if (src.isRange && resolvedDurs[idx] == null) {
-                    val prefix = if (isMulti) "Video ${idx + 1}/${sources.size}: " else ""
-                    onProgress("${prefix}Süre kontrol ediliyor…", 4)
-                    try {
-                        val meta = fetchInfo(appContext, src.url)
-                        if (resolvedTitles[idx].isEmpty()) resolvedTitles[idx] = meta.title
-                        if (resolvedDurs[idx] == null) resolvedDurs[idx] = meta.durationSec
-                    } catch (_: Throwable) {
-                    }
-                }
-                val dur = resolvedDurs[idx]
-                if (src.isRange && dur != null && dur > 0L) {
-                    if (src.startSec < 0L || src.startSec >= dur || src.endSec > dur || src.endSec <= src.startSec) {
-                        val label = if (isMulti) "Video ${idx + 1} aralığı" else "Dakika aralığı"
-                        throw IllegalArgumentException("$label video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
-                    }
+                rawByUrl.getOrPut(src.url) {
+                    downloadSource(
+                        app = app,
+                        url = src.url,
+                        itemDir = File(workDir, "src_$idx").apply { mkdirs() },
+                        selector = if (format == "mp3") mp3.selector else MP4_SELECTOR,
+                        label = label(idx),
+                        progressStart = 3 + idx * 67 / sources.size,
+                        progressEnd = 3 + (idx + 1) * 67 / sources.size,
+                        onProgress = onProgress
+                    )
                 }
             }
-
-            // Estimate unified MP3 spec for multi-video concat compatibility
-            val estOnePassSec = sources.indices.sumOf { idx ->
-                val src = sources[idx]
-                if (src.isRange) (src.endSec - src.startSec).coerceAtLeast(1L) else (resolvedDurs[idx] ?: 0L)
-            }
-            val unifiedMp3Bitrate = when {
-                estOnePassSec > 3600L -> "64k"
-                estOnePassSec > 900L -> "96k"
-                else -> "128k"
-            }
-            val unifiedMp3Channels = if (estOnePassSec > 3600L) "1" else "2"
-
-            val clipFiles = mutableListOf<File>()
-            var totalActualOnePassSec = 0L
-
-            sources.forEachIndexed { idx, src ->
-                checkCanceled()
-                val prefix = if (isMulti) "Video ${idx + 1}/${sources.size} " else ""
-                val itemDir = File(workDir, "src_$idx").apply { mkdirs() }
-
-                // Each video owns slice [sliceStart..sliceEnd] within 5..90% of total progress
-                val sliceStart = 5 + (idx * 85) / sources.size
-                val sliceEnd = 5 + ((idx + 1) * 85) / sources.size
-                val dlEnd = sliceStart + ((sliceEnd - sliceStart) * 70) / 100
-
-                val downloaded = downloadSource(
-                    appContext = appContext,
-                    url = src.url,
-                    itemDir = itemDir,
-                    format = format,
-                    isRange = src.isRange,
-                    labelPrefix = prefix,
-                    progressStart = sliceStart,
-                    progressEnd = dlEnd,
-                    onProgress = onProgress
-                )
-                checkCanceled()
-
-                if (resolvedTitles[idx].isEmpty() && !downloaded.title.isNullOrBlank()) {
-                    resolvedTitles[idx] = downloaded.title
-                }
-                if (resolvedDurs[idx] == null && downloaded.durationSec != null && downloaded.durationSec > 0L) {
-                    resolvedDurs[idx] = downloaded.durationSec
-                }
-
-                val rawDurationSec = downloaded.durationSec
-                    ?: resolvedDurs[idx]
-                    ?: probeFileDurationSec(downloaded.file)
-                val clipDurSec = if (src.isRange) {
-                    (src.endSec - src.startSec).coerceAtLeast(1L)
-                } else {
-                    rawDurationSec
-                }
-                totalActualOnePassSec += clipDurSec.coerceAtLeast(0L)
-
-                val clipFile = File(workDir, "clip_$idx.$clipExt")
-                prepareSingleClip(
-                    appContext = appContext,
-                    rawFile = downloaded.file,
-                    clipFile = clipFile,
-                    format = format,
-                    forceUnifiedSpec = isMulti,
-                    unifiedMp3Bitrate = unifiedMp3Bitrate,
-                    unifiedMp3Channels = unifiedMp3Channels,
-                    needsLocalTrim = downloaded.needsLocalTrim,
-                    startSec = src.startSec,
-                    clipDurationSec = clipDurSec,
-                    labelPrefix = prefix,
-                    progressStart = dlEnd,
-                    progressEnd = sliceEnd,
-                    onProgress = onProgress
-                )
-                itemDir.deleteRecursively()
-                checkCanceled()
-
-                if (!clipFile.exists() || clipFile.length() <= 0L) {
-                    throw IOException("${prefix}hazırlanamadı.")
-                }
-                clipFiles.add(clipFile)
+            val raws = sources.map { rawByUrl.getValue(it.url) }
+            val clipSecs = sources.indices.map { i ->
+                sources[i].clipSec(metas[i].durationSec ?: probeFileDurationSec(raws[i]))
             }
 
-            // Merge all clips + repeat N times in a single lossless concat pass
-            val finalTempFile = if (clipFiles.size == 1 && repeats == 1) {
-                clipFiles[0]
+            // 3) Cut and convert
+            val clips = prepareClips(app, workDir, sources, raws, clipSecs, format, mp3, repeats) { pct ->
+                onProgress("Hazırlanıyor…", 70 + pct * 22 / 100)
+            }
+
+            // 4) Join and repeat without re-encoding
+            val finalFile = if (clips.size == 1 && repeats == 1) {
+                clips[0]
             } else {
-                val stageText = when {
-                    isMulti && repeats > 1 -> "Birleştiriliyor ve tekrarlanıyor (${repeats}x)…"
-                    isMulti -> "Videolar birleştiriliyor…"
-                    else -> "Tekrarlanıyor (${repeats}x)…"
+                onProgress(if (repeats > 1) "Tekrarlanıyor (${repeats}x)…" else "Birleştiriliyor…", 92)
+                // Written twice: here and into Downloads
+                if (workDir.usableSpace < clips.sumOf { it.length() } * repeats * 2) {
+                    throw IOException("Telefonda yeterli boş depolama alanı yok.")
                 }
-                onProgress(stageText, 92)
-                val outFile = File(workDir, "final.$clipExt")
-                concatClipsLossless(
-                    appContext = appContext,
-                    workDir = workDir,
-                    clipFiles = clipFiles,
-                    outFile = outFile,
-                    repeats = repeats,
-                    format = format
-                )
-                clipFiles.forEach { it.delete() }
-                outFile
+                File(workDir, "final.$format").also { concatClips(app, workDir, clips, it, repeats) }
             }
             checkCanceled()
+            if (finalFile.length() <= 0L) throw IOException("Dosya oluşturulamadı.")
 
-            if (!finalTempFile.exists() || finalTempFile.length() <= 0L) {
-                throw IOException("Birleşik dosya oluşturulamadı.")
-            }
-
+            // 5) Save
             onProgress("Kütüphaneye kaydediliyor…", 97)
-            val firstTitle = resolvedTitles.firstOrNull { it.isNotBlank() } ?: "Kuran kaydı"
-            val combinedTitle = if (isMulti) "$firstTitle + ${sources.size - 1} video" else firstTitle
-            val outName = TimeUtils.sanitizeFilename(combinedTitle, repeats, clipExt)
-            val mimeType = if (format == "mp3") "audio/mpeg" else "video/mp4"
-            val estimatedTotalSec = totalActualOnePassSec * repeats.coerceAtLeast(1)
-            val saved = saveToDownloads(
-                appContext = appContext,
-                srcFile = finalTempFile,
-                title = combinedTitle,
-                displayName = outName,
-                mimeType = mimeType,
-                estimatedDurationSec = estimatedTotalSec,
+            val firstTitle = metas.firstOrNull { it.title.isNotEmpty() }?.title ?: "Kuran kaydı"
+            val title = if (isMulti) "$firstTitle + ${sources.size - 1} video" else firstTitle
+            return saveToDownloads(
+                appContext = app,
+                srcFile = finalFile,
+                title = title,
+                displayName = TimeUtils.sanitizeFilename(title, repeats, format),
+                mimeType = if (format == "mp3") "audio/mpeg" else "video/mp4",
+                estimatedDurationSec = clipSecs.sum() * repeats,
                 repeats = repeats
             )
-            onProgress("Tamamlandı", 100)
-            return saved
         } finally {
-            activeYtdlpProcessId.set(null)
-            activeFfmpegProcess.set(null)
             workDir.deleteRecursively()
         }
     }
 
+    private fun VideoSourceSpec.clipSec(fullSec: Long): Long = if (isRange) endSec - startSec else fullSec
+
+    // H.264 first: every phone decodes it in hardware, and equal streams can be joined without re-encoding
+    private const val MP4_SELECTOR = "bestvideo[vcodec^=avc1][height<=720]+bestaudio[ext=m4a]/" +
+        "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best[height<=720]/best"
+
+    private enum class Mp3Spec(val bitrate: String, val channels: String, val selector: String) {
+        SHORT("128k", "2", "bestaudio[abr<=128]/bestaudio/best"),
+        LONG("96k", "2", "bestaudio[abr<=128]/bestaudio/best"),
+        VERY_LONG("64k", "1", "bestaudio[abr<=80]/bestaudio[abr<=128]/bestaudio/best");
+
+        companion object {
+            fun forLength(sec: Long) = when {
+                sec > 3600L -> VERY_LONG
+                sec > 900L -> LONG
+                else -> SHORT
+            }
+        }
+    }
+
     private fun downloadSource(
-        appContext: Context,
+        app: Context,
         url: String,
         itemDir: File,
-        format: String,
-        isRange: Boolean,
-        labelPrefix: String,
+        selector: String,
+        label: String,
         progressStart: Int,
         progressEnd: Int,
         onProgress: (String, Int) -> Unit
-    ): DownloadedSource {
-        val span = (progressEnd - progressStart).coerceAtLeast(1)
-
-        fun cleanDir() {
+    ): File {
+        fun run(info: CachedInfo?, useAltClient: Boolean): File {
+            checkCanceled()
             itemDir.listFiles()?.forEach { it.delete() }
-        }
-
-        fun runYtdlp(useAltClient: Boolean): DownloadedSource {
-            cleanDir()
-            val req = YoutubeDLRequest(url)
-            req.addOption("--no-playlist")
-            req.addOption("--no-warnings")
-            req.addOption("--force-ipv4")
-            req.addOption("--continue")
-            req.addOption("--concurrent-fragments", "4")
-            req.addOption("--socket-timeout", "25")
-            req.addOption("--retries", "5")
-            req.addOption("--fragment-retries", "5")
-            req.addOption("--cache-dir", ytdlpCacheDir(appContext).absolutePath)
-            req.addOption("--newline")
-            req.addOption("--write-info-json")
-
-            if (useAltClient) {
-                req.addOption("--extractor-args", "youtube:player_client=visionos,android_vr")
+            // Ranges are downloaded whole and trimmed locally. --download-sections hands the transfer to
+            // FFmpeg, which reports no percentage, has no timeout and skips yt-dlp's chunked requests.
+            val req = (if (info != null) YoutubeDLRequest(emptyList()) else YoutubeDLRequest(url))
+                .addCommonOptions(app, useAltClient)
+                .addOption("--concurrent-fragments", "4")
+                .addOption("--socket-timeout", "25")
+                .addOption("--retries", "5")
+                .addOption("--fragment-retries", "5")
+                .addOption("--newline")
+                .addOption("-f", selector)
+                .addOption("--merge-output-format", "mp4")
+                .addOption("-o", File(itemDir, "raw.%(ext)s").absolutePath)
+            if (info != null) req.addOption("--load-info-json", info.file.absolutePath)
+            onProgress("${label}İndiriliyor…", if (progressStart > 3) progressStart else -1)
+            executeWatched(req, itemDir) { pct ->
+                onProgress("${label}İndiriliyor…", progressStart + pct * (progressEnd - progressStart) / 100)
             }
-
-            if (format == "mp3") {
-                req.addOption("-f", "bestaudio[abr<=128]/bestaudio/best")
-            } else {
-                req.addOption(
-                    "-f",
-                    "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/best[height<=720]/best"
-                )
-                req.addOption("--merge-output-format", "mp4")
-            }
-
-            req.addOption("-o", File(itemDir, "raw.%(ext)s").absolutePath)
-
-            val pid = "kuran-${UUID.randomUUID().toString().take(8)}"
-            activeYtdlpDir.set(itemDir.absolutePath)
-            activeYtdlpProcessId.set(pid)
-            var lastReported = progressStart
-            val lastOutputMs = AtomicLong(SystemClock.elapsedRealtime())
-            val finished = AtomicBoolean(false)
-            val merging = AtomicBoolean(false)
-            val stalled = AtomicBoolean(false)
-            val watchdog = thread(name = "ytdlp-watchdog", isDaemon = true) {
-                try {
-                    while (!finished.get()) {
-                        Thread.sleep(2_000L)
-                        val idleMs = SystemClock.elapsedRealtime() - lastOutputMs.get()
-                        if (!finished.get() && !merging.get() && idleMs > YTDLP_STALL_MS) {
-                            stalled.set(true)
-                            killActiveYtdlp()
-                            break
-                        }
-                    }
-                } catch (_: InterruptedException) {
-                }
-            }
-            try {
-                // No percentage exists until YouTube answers: show a moving bar, not a frozen one
-                onProgress("${labelPrefix}YouTube'a bağlanılıyor…", -1)
-                YoutubeDL.getInstance().execute(req, pid) { progress, _, line ->
-                    lastOutputMs.set(SystemClock.elapsedRealtime())
-                    if (line.startsWith("[Merger]")) merging.set(true)
-                    if (!canceled.get() && progress >= 0f) {
-                        val p = progress.toInt().coerceIn(0, 100)
-                        val mapped = (progressStart + (p * span) / 100).coerceIn(progressStart, progressEnd)
-                        if (mapped > lastReported || p > 0) {
-                            lastReported = mapped
-                            onProgress("${labelPrefix}indiriliyor %$p…", mapped)
-                        }
-                    }
-                }
-            } catch (e: Throwable) {
-                if (canceled.get()) throw UserCanceledException()
-                if (stalled.get()) throw IOException("yt-dlp timed out")
-                if (e is YoutubeDL.CanceledException) throw UserCanceledException()
-                throw e
-            } finally {
-                finished.set(true)
-                watchdog.interrupt()
-                activeYtdlpProcessId.compareAndSet(pid, null)
-                activeYtdlpDir.compareAndSet(itemDir.absolutePath, null)
-            }
-
-            checkCanceled()
-            val mediaFile = itemDir.listFiles()
-                ?.filter {
-                    it.isFile &&
-                        it.name.startsWith("raw.") &&
-                        !it.name.endsWith(".part") &&
-                        !it.name.endsWith(".ytdl") &&
-                        !it.name.endsWith(".json") &&
-                        it.length() > 0L
-                }
+            return itemDir.listFiles()
+                ?.filter { it.extension !in listOf("part", "ytdl", "json") && it.length() > 0L }
                 ?.maxByOrNull { it.length() }
-                ?: throw IOException("${labelPrefix}indirilen dosya bulunamadı.")
-
-            var title: String? = null
-            var dur: Long? = null
-            val infoFile = itemDir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".info.json") }
-            if (infoFile != null) {
-                try {
-                    val obj = org.json.JSONObject(infoFile.readText(Charsets.UTF_8))
-                    title = obj.optString("title", "").trim().takeIf { it.isNotBlank() }
-                    val d = obj.optDouble("duration", -1.0)
-                    if (d > 0.0) dur = d.toLong()
-                } catch (_: Throwable) {
-                }
-            }
-
-            return DownloadedSource(
-                file = mediaFile,
-                title = title,
-                durationSec = dur,
-                needsLocalTrim = isRange
-            )
+                ?: throw IOException("İndirilen dosya bulunamadı.")
         }
 
-        // Ranges are downloaded whole and trimmed locally. --download-sections hands the transfer to
-        // FFmpeg, which reports no percentage, has no timeout and skips yt-dlp's chunked requests.
         return try {
-            runYtdlp(useAltClient = false)
-        } catch (e: UserCanceledException) {
-            throw e
-        } catch (firstErr: Throwable) {
-            checkCanceled()
-            // Retry 1: alternative YouTube client (fast, avoids JS/SABR issues)
-            try {
-                onProgress("${labelPrefix}yeniden deneniyor…", -1)
-                return runYtdlp(useAltClient = true)
-            } catch (e: UserCanceledException) {
-                throw e
-            } catch (_: Throwable) {
-                checkCanceled()
-            }
-
-            // Retry 2: synchronized yt-dlp update if still failing
-            val updated = updateYtdlpOnError(appContext) { msg -> onProgress(msg, progressStart) }
-            if (updated) {
+            withFallbacks(app, { onProgress("$label$it", -1) }) { alt ->
+                val info = if (alt) null else freshInfo(url)
                 try {
-                    runYtdlp(useAltClient = false)
-                } catch (e: UserCanceledException) {
-                    throw e
-                } catch (secondErr: Throwable) {
-                    throw mapFriendlyError(secondErr)
+                    run(info, alt)
+                } catch (e: Throwable) {
+                    if (info == null || e.isStop()) throw e
+                    // Links are tied to the network they were made on: ask again after e.g. Wi-Fi -> mobile
+                    infoCache.remove(url)
+                    run(null, false)
                 }
-            } else {
-                throw mapFriendlyError(firstErr)
             }
+        } catch (e: Throwable) {
+            throw if (e.isStop()) e else mapFriendlyError(e)
         }
     }
 
-    private fun prepareSingleClip(
-        appContext: Context,
-        rawFile: File,
-        clipFile: File,
+    /** Runs yt-dlp, reports whole percentages and kills it when it goes silent. */
+    private fun executeWatched(req: YoutubeDLRequest, itemDir: File, onPercent: (Int) -> Unit) {
+        val id = "kuran-${UUID.randomUUID()}"
+        activeYtdlpDir.set(itemDir.absolutePath)
+        activeYtdlpProcessId.set(id)
+        val lastOutputMs = AtomicLong(SystemClock.elapsedRealtime())
+        val merging = AtomicBoolean(false)
+        val stalled = AtomicBoolean(false)
+        val watchdog = thread(name = "ytdlp-watchdog", isDaemon = true) {
+            try {
+                while (merging.get() || SystemClock.elapsedRealtime() - lastOutputMs.get() <= YTDLP_STALL_MS) {
+                    Thread.sleep(2_000L)
+                }
+                stalled.set(true)
+                killActiveYtdlp()
+            } catch (_: InterruptedException) {
+            }
+        }
+        var lastPct = 0
+        try {
+            YoutubeDL.getInstance().execute(req, id) { progress, _, line ->
+                lastOutputMs.set(SystemClock.elapsedRealtime())
+                if (line.startsWith("[Merger]")) merging.set(true)
+                val pct = progress.toInt().coerceIn(0, 100)
+                if (pct > lastPct && !canceled.get()) {
+                    lastPct = pct
+                    onPercent(pct)
+                }
+            }
+            checkCanceled()
+        } catch (e: Throwable) {
+            if (stalled.get()) throw IOException("yt-dlp timed out")
+            if (canceled.get() || e is YoutubeDL.CanceledException) throw UserCanceledException()
+            throw e
+        } finally {
+            watchdog.interrupt()
+            activeYtdlpProcessId.compareAndSet(id, null)
+            activeYtdlpDir.compareAndSet(itemDir.absolutePath, null)
+        }
+    }
+
+    /** Returns one ready-to-join file per source. MP3 clips are encoded in parallel (LAME uses one core). */
+    private fun prepareClips(
+        app: Context,
+        workDir: File,
+        sources: List<VideoSourceSpec>,
+        raws: List<File>,
+        clipSecs: List<Long>,
         format: String,
-        forceUnifiedSpec: Boolean,
-        unifiedMp3Bitrate: String,
-        unifiedMp3Channels: String,
-        needsLocalTrim: Boolean,
-        startSec: Long,
-        clipDurationSec: Long,
-        labelPrefix: String,
-        progressStart: Int,
-        progressEnd: Int,
-        onProgress: (String, Int) -> Unit
-    ) {
-        val span = (progressEnd - progressStart).coerceAtLeast(1)
-        val emitEncodeProgress: (Int) -> Unit = { encPct ->
-            val mapped = (progressStart + (encPct.coerceIn(0, 100) * span) / 100)
-                .coerceIn(progressStart, progressEnd)
-            val verb = if (needsLocalTrim) "kesiliyor" else if (format == "mp3") "MP3 hazırlanıyor" else "video hazırlanıyor"
-            onProgress("${labelPrefix}$verb %$encPct…", mapped)
+        mp3: Mp3Spec,
+        repeats: Int,
+        onPercent: (Int) -> Unit
+    ): List<File> {
+        val isMulti = sources.size > 1
+        val joinable = !isMulti || (format == "mp4" && sources.none { it.isRange } &&
+            raws.map { streamSignature(app, it) }.distinct().let { it.size == 1 && it[0] != null })
+
+        val percents = AtomicIntegerArray(sources.size)
+        fun prepare(i: Int): File {
+            val src = sources[i]
+            val raw = raws[i]
+            val clip = File(workDir, "clip_$i.$format")
+            val report = { pct: Int ->
+                percents.set(i, pct)
+                onPercent(sources.indices.sumOf { percents.get(it) } / sources.size)
+            }
+            // Seeking before -i is fast; the re-encode makes the cut exact
+            val input = if (src.isRange) {
+                listOf("-ss", "${src.startSec}", "-i", raw.absolutePath, "-t", "${clipSecs[i]}")
+            } else {
+                listOf("-i", raw.absolutePath)
+            }
+            if (format == "mp3") {
+                runFfmpeg(app, input + mp3Args(mp3) + clip.absolutePath, clipSecs[i], report)
+                return clip
+            }
+            if (joinable && !src.isRange && raw.extension == "mp4") return raw
+            // A copied cut keeps hidden frames from before the start. Players skip them, but joining
+            // would bring them back in every repeat, so a repeated cut has to be re-encoded.
+            if (joinable && (!src.isRange || repeats == 1)) {
+                try {
+                    runFfmpeg(app, input + MP4_COPY_ARGS + clip.absolutePath, clipSecs[i], report)
+                    return clip
+                } catch (_: IOException) {
+                    checkCanceled()
+                }
+            }
+            runFfmpeg(app, input + mp4Args(unified = isMulti) + clip.absolutePath, clipSecs[i], report)
+            return clip
         }
 
-        if (format == "mp3") {
-            val isVeryLong = clipDurationSec > 3600L || rawFile.length() > 60L * 1024L * 1024L
-            val bitrate = if (forceUnifiedSpec) unifiedMp3Bitrate else when {
-                isVeryLong -> "64k"
-                clipDurationSec > 900L || rawFile.length() > 15L * 1024L * 1024L -> "96k"
-                else -> "128k"
-            }
-            val channels = if (forceUnifiedSpec) unifiedMp3Channels else if (isVeryLong) "1" else "2"
+        val threads = if (format == "mp3") min(sources.size, Runtime.getRuntime().availableProcessors() / 2) else 1
+        if (threads <= 1) return sources.indices.map { prepare(it) }
+        val pool = Executors.newFixedThreadPool(min(threads, 4))
+        try {
+            return pool.invokeAll(sources.indices.map { Callable { prepare(it) } }).map { it.get() }
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 
-            if (!forceUnifiedSpec && !needsLocalTrim && rawFile.extension.equals("mp3", ignoreCase = true) && !isVeryLong) {
-                onProgress("${labelPrefix}hazırlanıyor…", progressEnd)
-                if (rawFile.renameTo(clipFile)) return
-            }
+    private fun mp3Args(spec: Mp3Spec) = listOf(
+        "-vn", "-c:a", "libmp3lame", "-compression_level", "9",
+        "-b:a", spec.bitrate, "-ar", "44100", "-ac", spec.channels
+    )
 
-            onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP3 hazırlanıyor…", progressStart)
-            val args = mutableListOf("-hide_banner", "-loglevel", "error", "-y", "-threads", "0")
-            if (needsLocalTrim && clipDurationSec > 0L) {
-                args.addAll(listOf("-ss", startSec.toString()))
-            }
-            args.addAll(listOf("-i", rawFile.absolutePath))
-            if (needsLocalTrim && clipDurationSec > 0L) {
-                args.addAll(listOf("-t", clipDurationSec.toString()))
-            }
-            args.addAll(
-                listOf(
-                    "-vn",
-                    "-c:a", "libmp3lame",
-                    "-compression_level", "9",
-                    "-b:a", bitrate,
-                    "-ar", "44100",
-                    "-ac", channels,
-                    clipFile.absolutePath
-                )
-            )
-            runFfmpeg(
-                appContext = appContext,
-                args = args,
-                cwd = rawFile.parentFile!!,
-                expectedDurationSec = clipDurationSec,
-                onEncodeProgress = emitEncodeProgress
+    private val MP4_COPY_ARGS = listOf("-map", "0:v:0", "-map", "0:a:0?", "-c", "copy")
+
+    private fun mp4Args(unified: Boolean) = listOf("-map", "0:v:0", "-map", "0:a:0?") +
+        (if (unified) {
+            listOf(
+                "-vf", "scale=1280:720:force_original_aspect_ratio=decrease," +
+                    "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p",
+                "-video_track_timescale", "90000"
             )
         } else {
-            if (!forceUnifiedSpec) {
-                if (!needsLocalTrim && rawFile.extension.equals("mp4", ignoreCase = true)) {
-                    onProgress("${labelPrefix}hazırlanıyor…", progressEnd)
-                    if (rawFile.renameTo(clipFile)) return
-                }
+            listOf("-pix_fmt", "yuv420p")
+        }) +
+        listOf(
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"
+        )
 
-                onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP4 hazırlanıyor…", progressStart)
-                val copyArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y", "-threads", "0")
-                if (needsLocalTrim && clipDurationSec > 0L) copyArgs.addAll(listOf("-ss", startSec.toString()))
-                copyArgs.addAll(listOf("-i", rawFile.absolutePath))
-                if (needsLocalTrim && clipDurationSec > 0L) copyArgs.addAll(listOf("-t", clipDurationSec.toString()))
-                copyArgs.addAll(
-                    listOf(
-                        "-map", "0:v:0",
-                        "-map", "0:a:0?",
-                        "-c", "copy",
-                        "-movflags", "+faststart",
-                        clipFile.absolutePath
-                    )
-                )
-                try {
-                    runFfmpeg(appContext, copyArgs, rawFile.parentFile!!, clipDurationSec, emitEncodeProgress)
-                    if (clipFile.exists() && clipFile.length() > 0L) return
-                } catch (e: UserCanceledException) {
-                    throw e
-                } catch (_: Throwable) {
-                    clipFile.delete()
-                }
-            }
-
-            onProgress("${labelPrefix}video hazırlanıyor…", progressStart)
-            val transArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y", "-threads", "0")
-            if (needsLocalTrim && clipDurationSec > 0L) transArgs.addAll(listOf("-ss", startSec.toString()))
-            transArgs.addAll(listOf("-i", rawFile.absolutePath))
-            if (needsLocalTrim && clipDurationSec > 0L) transArgs.addAll(listOf("-t", clipDurationSec.toString()))
-            transArgs.addAll(listOf("-map", "0:v:0", "-map", "0:a:0?"))
-            if (forceUnifiedSpec) {
-                transArgs.addAll(
-                    listOf(
-                        "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
-                        "-video_track_timescale", "90000"
-                    )
-                )
-            } else {
-                transArgs.addAll(listOf("-pix_fmt", "yuv420p"))
-            }
-            transArgs.addAll(
-                listOf(
-                    "-c:v", "libx264",
-                    "-preset", "ultrafast",
-                    "-crf", "23",
-                    "-c:a", "aac",
-                    "-b:a", "128k",
-                    "-ar", "44100",
-                    "-ac", "2",
-                    "-movflags", "+faststart",
-                    clipFile.absolutePath
-                )
+    /** Files with equal signatures share codec setup byte for byte, so they can be joined as they are. */
+    private fun streamSignature(app: Context, file: File): String? = try {
+        val out = StringBuilder()
+        val code = runNative(
+            app, "libffprobe.so",
+            listOf(
+                "-v", "error", "-show_data_hash", "sha256", "-show_entries",
+                "stream=codec_name,width,height,r_frame_rate,time_base,sample_rate,channels,extradata_hash",
+                "-of", "compact=p=0:nk=1", file.absolutePath
             )
-            runFfmpeg(
-                appContext = appContext,
-                args = transArgs,
-                cwd = rawFile.parentFile!!,
-                expectedDurationSec = clipDurationSec,
-                onEncodeProgress = emitEncodeProgress
-            )
-        }
+        ) { out.append(it).append('\n') }
+        out.toString().takeIf { code == 0 && it.isNotBlank() }
+    } catch (_: IOException) {
+        checkCanceled()
+        null
     }
 
-    private fun concatClipsLossless(
-        appContext: Context,
-        workDir: File,
-        clipFiles: List<File>,
-        outFile: File,
-        repeats: Int,
-        format: String
-    ) {
+    private fun concatClips(app: Context, workDir: File, clips: List<File>, outFile: File, repeats: Int) {
         val listFile = File(workDir, "list.txt")
-        listFile.bufferedWriter().use { w ->
-            repeat(repeats) {
-                for (clip in clipFiles) {
-                    val safeName = clip.name.replace("'", "'\\''")
-                    w.write("file '$safeName'\n")
-                }
-            }
-        }
-
-        val args = mutableListOf(
-            "-hide_banner",
-            "-loglevel", "error",
-            "-y",
-            "-f", "concat",
-            "-safe", "0",
-            "-i", listFile.absolutePath,
-            "-c", "copy"
+        val once = clips.joinToString("") { "file '${it.absolutePath}'\n" }
+        listFile.bufferedWriter().use { w -> repeat(repeats) { w.write(once) } }
+        runFfmpeg(
+            app,
+            listOf("-f", "concat", "-safe", "0", "-i", listFile.absolutePath, "-c", "copy", outFile.absolutePath)
         )
-        if (format == "mp4") {
-            args.addAll(listOf("-movflags", "+faststart"))
-        }
-        args.add(outFile.absolutePath)
-
-        runFfmpeg(appContext, args, workDir)
     }
 
     private fun probeFileDurationSec(file: File): Long {
@@ -803,72 +630,77 @@ object MediaEngine {
     }
 
     private fun runFfmpeg(
-        appContext: Context,
+        app: Context,
         args: List<String>,
-        cwd: File,
         expectedDurationSec: Long = 0L,
-        onEncodeProgress: ((Int) -> Unit)? = null
+        onPercent: ((Int) -> Unit)? = null
     ) {
-        checkCanceled()
-        val nativeDir = File(appContext.applicationInfo.nativeLibraryDir)
-        val ffmpegBin = File(nativeDir, "libffmpeg.so")
-        if (!ffmpegBin.exists()) {
-            throw IOException("FFmpeg bileşeni bulunamadı.")
-        }
-
-        val baseDir = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
-        val ffmpegLibDir = File(baseDir, "packages/ffmpeg/usr/lib")
-        val pythonLibDir = File(baseDir, "packages/python/usr/lib")
-
-        val fullArgs = if (expectedDurationSec > 0L && onEncodeProgress != null) {
-            listOf(ffmpegBin.absolutePath, "-nostats", "-progress", "pipe:1") + args
-        } else {
-            listOf(ffmpegBin.absolutePath) + args
-        }
-
-        val pb = ProcessBuilder(fullArgs)
-            .directory(cwd)
-            .redirectErrorStream(true)
-
-        pb.environment().apply {
-            this["LD_LIBRARY_PATH"] = "${ffmpegLibDir.absolutePath}:${pythonLibDir.absolutePath}:${nativeDir.absolutePath}"
-            this["TMPDIR"] = appContext.cacheDir.absolutePath
-        }
-
-        val proc = pb.start()
-        activeFfmpegProcess.set(proc)
-        val output = StringBuilder()
+        val errors = StringBuilder()
         var lastPct = -1
-        val totalUs = expectedDurationSec * 1_000_000L
-
-        try {
-            proc.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { line ->
-                    if (totalUs > 0L && onEncodeProgress != null && line.startsWith("out_time_us=")) {
-                        val us = line.substringAfter("out_time_us=").trim().toLongOrNull()
-                        if (us != null && us >= 0L) {
-                            val pct = ((us * 100L) / totalUs).toInt().coerceIn(0, 99)
-                            if (pct > lastPct) {
-                                lastPct = pct
-                                onEncodeProgress(pct)
-                            }
-                        }
-                    } else if (!line.contains('=') && output.length < 2000) {
-                        output.append(line).append('\n')
+        val code = runNative(
+            app, "libffmpeg.so",
+            listOf("-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y") + args
+        ) { line ->
+            if (line.startsWith("out_time_us=")) {
+                val us = line.substringAfter('=').trim().toLongOrNull() ?: 0L
+                if (expectedDurationSec > 0L) {
+                    val pct = (us / (expectedDurationSec * 10_000L)).toInt().coerceIn(0, 99)
+                    if (pct > lastPct) {
+                        lastPct = pct
+                        onPercent?.invoke(pct)
                     }
                 }
+            } else if ('=' !in line && errors.length < 2000) {
+                errors.append(line).append('\n')
             }
-            val code = proc.waitFor()
+        }
+        if (code != 0) throw IOException("FFmpeg hatası ($code): ${errors.trim().take(240)}")
+        onPercent?.invoke(100)
+    }
+
+    /** Runs a bundled binary, feeds its output to [onLine] and returns the exit code. */
+    private fun runNative(app: Context, binary: String, args: List<String>, onLine: (String) -> Unit): Int {
+        checkCanceled()
+        val nativeDir = app.applicationInfo.nativeLibraryDir
+        val packages = File(app.noBackupFilesDir, "${YoutubeDL.baseName}/packages").absolutePath
+        val proc = ProcessBuilder(listOf("$nativeDir/$binary") + args)
+            .redirectErrorStream(true)
+            .apply {
+                environment()["LD_LIBRARY_PATH"] = "$packages/ffmpeg/usr/lib:$packages/python/usr/lib:$nativeDir"
+                environment()["TMPDIR"] = app.cacheDir.absolutePath
+            }
+            .start()
+        activeFfmpeg.add(proc)
+        try {
             if (canceled.get()) throw UserCanceledException()
-            if (code != 0) {
-                throw IOException("FFmpeg hatası ($code): ${output.toString().trim().take(240)}")
-            }
-            onEncodeProgress?.invoke(100)
-        } catch (_: InterruptedException) {
-            proc.destroy()
-            throw UserCanceledException()
+            proc.inputStream.bufferedReader().useLines { lines -> lines.forEach(onLine) }
+            val code = proc.waitFor()
+            checkCanceled()
+            return code
+        } catch (e: IOException) {
+            checkCanceled() // Killing the process closes the stream we were reading
+            throw e
         } finally {
-            activeFfmpegProcess.compareAndSet(proc, null)
+            activeFfmpeg.remove(proc)
+            proc.destroy()
+        }
+    }
+
+    /** Lets the kernel copy the data instead of passing it through a small buffer. */
+    private fun copyTo(src: File, out: FileOutputStream) {
+        FileInputStream(src).use { input ->
+            out.use {
+                val from = input.channel
+                val to = out.channel
+                val size = from.size()
+                var pos = 0L
+                while (pos < size) {
+                    checkCanceled()
+                    val n = from.transferTo(pos, 8L * 1024L * 1024L, to)
+                    if (n <= 0L) throw IOException("Dosya yazılamadı.")
+                    pos += n
+                }
+            }
         }
     }
 
@@ -895,18 +727,8 @@ object MediaEngine {
                 ?: throw IOException("İndirilenler klasörüne kayıt başlatılamadı.")
 
             try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(srcFile).use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            checkCanceled()
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                        }
-                        out.flush()
-                    }
-                } ?: throw IOException("Dosya yazılamadı.")
+                val fd = resolver.openFileDescriptor(uri, "w") ?: throw IOException("Dosya yazılamadı.")
+                copyTo(srcFile, ParcelFileDescriptor.AutoCloseOutputStream(fd))
 
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
@@ -945,18 +767,7 @@ object MediaEngine {
                 idx++
             }
 
-            FileInputStream(srcFile).use { input ->
-                FileOutputStream(destFile).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        checkCanceled()
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                    }
-                    out.flush()
-                }
-            }
+            copyTo(srcFile, FileOutputStream(destFile))
 
             MediaScannerConnection.scanFile(
                 appContext,

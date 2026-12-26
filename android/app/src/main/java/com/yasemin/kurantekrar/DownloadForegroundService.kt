@@ -20,7 +20,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 
 sealed class JobState {
     object Idle : JobState()
@@ -54,7 +56,7 @@ class DownloadForegroundService : Service() {
                 MediaEngine.cancelCurrent()
                 activeJob?.cancel()
                 _state.value = JobState.Idle
-                stopForegroundCompat()
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -68,17 +70,13 @@ class DownloadForegroundService : Service() {
                 val isRanges = intent.getBooleanArrayExtra(EXTRA_IS_RANGES) ?: BooleanArray(urls.size)
                 val starts = intent.getLongArrayExtra(EXTRA_STARTS) ?: LongArray(urls.size)
                 val ends = intent.getLongArrayExtra(EXTRA_ENDS) ?: LongArray(urls.size)
-                val titles = intent.getStringArrayExtra(EXTRA_TITLES) ?: Array(urls.size) { "" }
-                val durations = intent.getLongArrayExtra(EXTRA_DURATIONS) ?: LongArray(urls.size) { -1L }
 
                 val sources = urls.indices.map { i ->
                     VideoSourceSpec(
                         url = urls[i],
                         isRange = isRanges.getOrElse(i) { false },
                         startSec = starts.getOrElse(i) { 0L },
-                        endSec = ends.getOrElse(i) { 0L },
-                        knownTitle = titles.getOrNull(i)?.ifBlank { null },
-                        knownDurationSec = durations.getOrElse(i) { -1L }.takeIf { it > 0L }
+                        endSec = ends.getOrElse(i) { 0L }
                     )
                 }
 
@@ -91,16 +89,20 @@ class DownloadForegroundService : Service() {
 
                 activeJob = serviceScope.launch {
                     try {
-                        val result = MediaEngine.downloadMergeAndRepeat(
-                            context = applicationContext,
-                            sources = sources,
-                            repeats = repeats,
-                            format = format,
-                            onProgress = { text, pct ->
-                                _state.value = JobState.Running(text, pct)
-                                updateNotification(text, pct)
-                            }
-                        )
+                        val result = runInterruptible {
+                            MediaEngine.downloadMergeAndRepeat(
+                                context = applicationContext,
+                                sources = sources,
+                                repeats = repeats,
+                                format = format,
+                                onProgress = { text, pct ->
+                                    if (isActive) {
+                                        _state.value = JobState.Running(text, pct)
+                                        updateNotification(text, pct)
+                                    }
+                                }
+                            )
+                        }
                         val libItem = LibraryRepository.recordGeneratedItem(
                             context = applicationContext,
                             title = result.title,
@@ -118,14 +120,18 @@ class DownloadForegroundService : Service() {
                             sizeBytes = result.sizeBytes,
                             libraryItem = libItem
                         )
-                    } catch (_: MediaEngine.UserCanceledException) {
-                        _state.value = JobState.Idle
                     } catch (err: Throwable) {
-                        val msg = err.message ?: "İşlem tamamlanamadı. Lütfen tekrar dene."
-                        _state.value = JobState.Error(msg)
+                        // After a cancel the state is already Idle and may belong to a newer download
+                        if (isActive) {
+                            _state.value = if (err is MediaEngine.UserCanceledException) {
+                                JobState.Idle
+                            } else {
+                                JobState.Error(err.message ?: "İşlem tamamlanamadı. Lütfen tekrar dene.")
+                            }
+                        }
                     } finally {
                         releaseWakeLock()
-                        stopForegroundCompat()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
                 }
@@ -135,6 +141,7 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeJob?.isActive == true) MediaEngine.cancelCurrent()
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
@@ -180,12 +187,9 @@ class DownloadForegroundService : Service() {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
-        val pendingOpen = PendingIntent.getActivity(this, 0, openIntent, piFlags)
+        val pendingOpen = PendingIntent.getActivity(
+            this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_loop)
@@ -223,15 +227,6 @@ class DownloadForegroundService : Service() {
         }
     }
 
-    private fun stopForegroundCompat() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
-        }
-    }
-
     companion object {
         private const val CHANNEL_ID = "kuran_tekrar_download"
         private const val NOTIF_ID = 1042
@@ -243,8 +238,6 @@ class DownloadForegroundService : Service() {
         const val EXTRA_IS_RANGES = "extra_is_ranges"
         const val EXTRA_STARTS = "extra_starts"
         const val EXTRA_ENDS = "extra_ends"
-        const val EXTRA_TITLES = "extra_titles"
-        const val EXTRA_DURATIONS = "extra_durations"
         const val EXTRA_REPEATS = "extra_repeats"
         const val EXTRA_FORMAT = "extra_format"
 
