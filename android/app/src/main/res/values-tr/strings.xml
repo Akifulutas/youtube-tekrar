@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Navigation -->
+    <string name="nav_library">Kütüphanem</string>
+    <string name="nav_create">Yenisini üret</string>
+    <string name="about">Hakkında</string>
+
+    <!-- Library -->
+    <string name="library_empty_title">Henüz kayıt yok</string>
+    <string name="library_empty_sub">Bir YouTube videosu seç, ezberlemek istediğin bölümü ve kaç kez tekrarlanacağını belirle. Kaydın burada saklanır, ekran kapalıyken de çalar.</string>
+    <string name="library_create_cta">İlk kaydını üret</string>
+    <string name="library_listen_btn">Şimdi dinle</string>
+    <string name="download_bg_hint">Arka planda sürer, uygulamayı zorla kapatma yeter</string>
+    <string name="import_hint">Bitene kadar uygulamayı açık tut</string>
+    <string name="default_title">Kayıt</string>
+
+    <!-- Item menu and dialogs -->
+    <string name="action_play">Oynat</string>
+    <string name="action_pause">Duraklat</string>
+    <string name="action_rename">Adını değiştir</string>
+    <string name="action_share">Paylaş</string>
+    <string name="action_delete">Sil</string>
+    <string name="action_save">Kaydet</string>
+    <string name="action_cancel">Vazgeç</string>
+    <string name="action_close">Kapat</string>
+    <string name="action_add">Ekle</string>
+    <string name="delete_title">Kayıt silinsin mi?</string>
+    <string name="delete_message">“%1$s” telefonundan silinecek. Bu işlem geri alınamaz.</string>
+    <string name="delete_failed">Dosya silinemedi.</string>
+    <string name="share_failed">Dosya paylaşılamadı.</string>
+    <string name="no_browser">Tarayıcı bulunamadı.</string>
+    <string name="about_message">Sürüm %1$s\n\nEzberle, öğrenmek istediğin bölümü istediğin kadar tekrarlar. Her şey telefonunda olur: hesap, reklam ve takip yoktur.\n\nYalnızca kullanma hakkın olan videoları indir.\n\nyt-dlp, FFmpeg, youtubedl-android ve AndroidX Media3 ile yapıldı.</string>
+    <string name="about_updates">Güncellemeler ve kaynak kod</string>
+
+    <!-- Player -->
+    <string name="player_bg_hint">Ekran kapalıyken çalmaya devam eder</string>
+    <string name="player_loop_off">Döngü</string>
+    <string name="player_loop_on">Döngü açık</string>
+    <string name="player_paused">Duraklatıldı</string>
+    <string name="player_playing">Çalıyor</string>
+    <string name="player_close">Oynatıcıyı kapat</string>
+    <string name="player_back">Kütüphaneye dön</string>
+    <string name="player_prev">Önceki</string>
+    <string name="player_next">Sonraki</string>
+    <string name="player_rewind">15 saniye geri</string>
+    <string name="player_forward">15 saniye ileri</string>
+    <string name="player_position">Çalma konumu</string>
+    <string name="player_speed">Çalma hızı, %1$s</string>
+    <string name="player_failed">Bu kayıt çalınamıyor. Dosya taşınmış veya silinmiş olabilir.</string>
+    <string name="more_options">Seçenekler</string>
+    <string name="media_video">MP4 video</string>
+    <string name="media_audio">MP3 ses</string>
+
+    <!-- Create -->
+    <string name="btn_add_video">+ Video ekle</string>
+    <string name="youtube_link">YouTube linki</string>
+    <string name="video_number">Video %1$d</string>
+    <string name="hint_link">YouTube linkini yapıştır</string>
+    <string name="btn_paste">Yapıştır</string>
+    <string name="mode_full">Videonun tamamı</string>
+    <string name="mode_full_short">Tamamı</string>
+    <string name="mode_range">Dakika aralığı</string>
+    <string name="label_start">Başlangıç</string>
+    <string name="label_end">Bitiş</string>
+    <string name="label_repeats">Kaç tekrar</string>
+    <string name="label_repeats_multi">Birleşik kaç tekrar</string>
+    <string name="label_format">Format</string>
+    <string name="total_duration">Toplam süre: %1$s</string>
+    <string name="repeat_less">Tekrarı azalt</string>
+    <string name="repeat_more">Tekrarı artır</string>
+    <string name="card_drag">Sıralamak için sürükle</string>
+    <string name="card_clear">Temizle veya kaldır</string>
+    <string name="btn_download">İndir</string>
+    <string name="btn_downloaded">İndirildi</string>
+    <string name="btn_cancel">İptal et</string>
+    <string name="saved_to_library">Kütüphanene kaydedildi (%1$s)</string>
+    <string name="clipboard_empty">Panoda link yok</string>
+    <string name="max_videos">En fazla %1$d video eklenebilir</string>
+    <string name="info_loading">Video bilgisi alınıyor…</string>
+    <string name="info_failed">Video bilgisi alınamadı. Yine de indirmeyi deneyebilirsin.</string>
+    <string name="youtube_video">YouTube videosu</string>
+
+    <!-- Progress -->
+    <string name="notif_channel_name">İndirme durumu</string>
+    <string name="step_preparing">Hazırlanıyor…</string>
+    <string name="step_engine">İlk kullanım için hazırlanıyor…</string>
+    <string name="step_updating">İndirici güncelleniyor…</string>
+    <string name="step_retrying">Yeniden deneniyor…</string>
+    <string name="step_connecting">YouTube’a bağlanılıyor…</string>
+    <string name="step_downloading">İndiriliyor…</string>
+    <string name="step_repeating">%1$d kez tekrarlanıyor…</string>
+    <string name="step_joining">Birleştiriliyor…</string>
+    <string name="step_saving">Kütüphaneye kaydediliyor…</string>
+    <string name="step_of_video">Video %1$d/%2$d · %3$s</string>
+    <string name="title_and_more">%1$s + %2$d video</string>
+    <string name="percent">%%%1$d</string>
+
+    <!-- Errors -->
+    <string name="error_for_video">Video %1$d: %2$s</string>
+    <string name="error_link">Geçerli bir YouTube video linki yapıştır.</string>
+    <string name="error_range_format">Dakika aralığını 00:00 biçiminde gir.</string>
+    <string name="error_range_order">Bitiş, başlangıçtan sonra olmalı.</string>
+    <string name="error_range_length">Aralık, videonun süresini (%1$s) aşamaz.</string>
+    <string name="error_repeats">Tekrar sayısı 1 ile %1$d arasında olmalı.</string>
+    <string name="error_storage_permission">Dosyayı kaydetmek için depolama izni gerekiyor.</string>
+    <string name="error_network">İnternet bağlantısı kurulamadı. Bağlantını kontrol edip tekrar dene.</string>
+    <string name="error_unavailable">Bu video herkese açık değil veya kaldırılmış.</string>
+    <string name="error_space">Telefonunda yeterli boş alan yok.</string>
+    <string name="error_verify">YouTube doğrulama istedi. Biraz bekle veya Wi-Fi ile mobil veri arasında geçiş yap, sonra tekrar dene.</string>
+    <string name="error_download">Video indirilemedi. Linki kontrol edip tekrar dene.</string>
+    <string name="error_timeout">Android bu uzun işlemi durdurdu. Daha az tekrar veya daha kısa bir aralıkla dene.</string>
+    <string name="error_generic">İşlem tamamlanamadı. Lütfen tekrar dene.</string>
+
+    <!-- Import from another app -->
+    <string name="import_running">Ekleniyor: %1$d/%2$d</string>
+    <string name="import_title">Kütüphanene eklensin mi?</string>
+
+    <!-- Units -->
+    <string name="unit_seconds">%1$d sn</string>
+    <string name="unit_minutes">%1$d dk</string>
+    <string name="unit_hours">%1$s saat</string>
+    <string name="format_locale">tr</string>
+
+    <plurals name="repeat_count">
+        <item quantity="one">%1$d tekrar</item>
+        <item quantity="other">%1$d tekrar</item>
+    </plurals>
+    <plurals name="import_message">
+        <item quantity="one">%1$d kayıt Ezberle’ye kopyalanacak.</item>
+        <item quantity="other">%1$d kayıt Ezberle’ye kopyalanacak.</item>
+    </plurals>
+    <plurals name="import_done">
+        <item quantity="one">%1$d kayıt eklendi</item>
+        <item quantity="other">%1$d kayıt eklendi</item>
+    </plurals>
+    <plurals name="import_failed">
+        <item quantity="one">%1$d kayıt eklenemedi</item>
+        <item quantity="other">%1$d kayıt eklenemedi</item>
+    </plurals>
+</resources>

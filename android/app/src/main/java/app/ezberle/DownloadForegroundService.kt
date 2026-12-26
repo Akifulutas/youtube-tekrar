@@ -1,4 +1,4 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -83,9 +83,10 @@ class DownloadForegroundService : Service() {
                 val repeats = intent.getIntExtra(EXTRA_REPEATS, 1)
                 val format = intent.getStringExtra(EXTRA_FORMAT) ?: "mp3"
 
-                startForegroundCompat(buildNotification("Hazırlanıyor…", -1))
+                val preparing = getString(R.string.step_preparing)
+                startForegroundCompat(buildNotification(preparing, -1))
                 acquireWakeLock()
-                _state.value = JobState.Running("Hazırlanıyor…", -1)
+                _state.value = JobState.Running(preparing, -1)
 
                 activeJob = serviceScope.launch {
                     try {
@@ -126,7 +127,9 @@ class DownloadForegroundService : Service() {
                             _state.value = if (err is MediaEngine.UserCanceledException) {
                                 JobState.Idle
                             } else {
-                                JobState.Error(err.message ?: "İşlem tamamlanamadı. Lütfen tekrar dene.")
+                                JobState.Error(
+                                    (err as? MediaEngine.FriendlyException)?.message ?: getString(R.string.error_generic)
+                                )
                             }
                         }
                     } finally {
@@ -140,6 +143,15 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Android 15 limits background downloads to six hours a day and crashes apps that go on. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        MediaEngine.cancelCurrent()
+        activeJob?.cancel()
+        _state.value = JobState.Error(getString(R.string.error_timeout))
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() {
         if (activeJob?.isActive == true) MediaEngine.cancelCurrent()
         releaseWakeLock()
@@ -150,7 +162,7 @@ class DownloadForegroundService : Service() {
     private fun acquireWakeLock() {
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KuranTekrar::DownloadWakeLock")
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Ezberle::Download")
                 .apply {
                     setReferenceCounted(false)
                     acquire(120L * 60L * 1000L)
@@ -191,14 +203,21 @@ class DownloadForegroundService : Service() {
             this, 0, openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val pendingCancel = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, DownloadForegroundService::class.java).setAction(ACTION_CANCEL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_loop)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
-            .setSubText("Arka planda iniyor")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingOpen)
+            .addAction(0, getString(R.string.btn_cancel), pendingCancel)
 
         if (progressPct in 0..100) {
             builder.setProgress(100, progressPct, false)
@@ -228,11 +247,11 @@ class DownloadForegroundService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "kuran_tekrar_download"
+        private const val CHANNEL_ID = "downloads"
         private const val NOTIF_ID = 1042
 
-        const val ACTION_START = "com.yasemin.kurantekrar.ACTION_START"
-        const val ACTION_CANCEL = "com.yasemin.kurantekrar.ACTION_CANCEL"
+        const val ACTION_START = "app.ezberle.ACTION_START"
+        const val ACTION_CANCEL = "app.ezberle.ACTION_CANCEL"
 
         const val EXTRA_URLS = "extra_urls"
         const val EXTRA_IS_RANGES = "extra_is_ranges"

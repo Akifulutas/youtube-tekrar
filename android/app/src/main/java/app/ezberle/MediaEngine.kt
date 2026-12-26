@@ -1,4 +1,4 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import android.content.ContentValues
 import android.content.Context
@@ -21,6 +21,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -61,7 +62,7 @@ private class CachedInfo(val meta: VideoMeta, val file: File) {
 }
 
 object MediaEngine {
-    private const val PREFS = "kuran_tekrar_prefs"
+    private const val PREFS = "ezberle"
     private const val KEY_BUNDLED_YTDLP_VER = "bundled_ytdlp_version"
     private const val BUNDLED_YTDLP_VERSION = "2026.12.12-pyc"
 
@@ -87,7 +88,7 @@ object MediaEngine {
     private val activeFfmpeg = ConcurrentHashMap.newKeySet<java.lang.Process>()
     private val canceled = AtomicBoolean(false)
 
-    class UserCanceledException : Exception("İndirme iptal edildi.")
+    class UserCanceledException : Exception()
 
     fun resetCancel() {
         canceled.set(false)
@@ -184,7 +185,7 @@ object MediaEngine {
     fun ensureInitialized(context: Context, onStatus: ((String) -> Unit)? = null) {
         val appContext = context.applicationContext
         if (!engineReady) {
-            onStatus?.invoke("Motor hazırlanıyor…")
+            onStatus?.invoke(appContext.getString(R.string.step_engine))
             warmUpBinariesOnly(appContext)
         }
     }
@@ -199,7 +200,7 @@ object MediaEngine {
     ): Boolean {
         synchronized(updateLock) {
             if (updatedOnErrorThisSession) return false
-            onStatus?.invoke("İndirici güncelleniyor…")
+            onStatus?.invoke(appContext.getString(R.string.step_updating))
             val ok = listOf(YoutubeDL.UpdateChannel.STABLE, YoutubeDL.UpdateChannel.NIGHTLY).any { channel ->
                 try {
                     YoutubeDL.getInstance().updateYoutubeDL(appContext, channel) != null
@@ -227,7 +228,7 @@ object MediaEngine {
             if (e.isStop()) throw e
             e
         }
-        onStatus("Yeniden deneniyor…")
+        onStatus(app.getString(R.string.step_retrying))
         try {
             return block(true)
         } catch (e: Throwable) {
@@ -298,32 +299,33 @@ object MediaEngine {
         onProgress: (String, Int) -> Unit
     ): DownloadOutput {
         Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
-        require(sources.isNotEmpty()) { "En az bir video seçmelisin." }
+        require(sources.isNotEmpty())
 
         val app = context.applicationContext
         resetCancel()
         ensureInitialized(app) { onProgress(it, -1) }
 
         val workDir = File(app.externalCacheDir ?: app.cacheDir, "work/${UUID.randomUUID()}")
-        if (!workDir.mkdirs()) throw IOException("Geçici çalışma klasörü oluşturulamadı.")
+        if (!workDir.mkdirs()) throw IOException(app.getString(R.string.error_space))
 
         val isMulti = sources.size > 1
-        fun label(idx: Int) = if (isMulti) "Video ${idx + 1}/${sources.size} · " else ""
+        fun step(idx: Int, text: String) =
+            if (isMulti) app.getString(R.string.step_of_video, idx + 1, sources.size, text) else text
 
         try {
             // 1) Title and length; instant when the link was already looked up in the form
             val metas = sources.mapIndexed { idx, src ->
                 checkCanceled()
-                onProgress("${label(idx)}YouTube'a bağlanılıyor…", -1)
+                onProgress(step(idx, app.getString(R.string.step_connecting)), -1)
                 val meta = try {
                     fetchInfo(app, src.url)
                 } catch (e: Throwable) {
-                    throw if (e.isStop()) e else mapFriendlyError(e)
+                    throw if (e.isStop()) e else friendlyError(app, e)
                 }
                 val dur = meta.durationSec
                 if (src.isRange && dur != null && (src.endSec > dur || src.startSec !in 0L until src.endSec)) {
-                    val what = if (isMulti) "Video ${idx + 1} aralığı" else "Dakika aralığı"
-                    throw IllegalArgumentException("$what video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
+                    val msg = app.getString(R.string.error_range_length, TimeUtils.formatClock(dur))
+                    throw FriendlyException(if (isMulti) app.getString(R.string.error_for_video, idx + 1, msg) else msg)
                 }
                 meta
             }
@@ -339,7 +341,7 @@ object MediaEngine {
                         url = src.url,
                         itemDir = File(workDir, "src_$idx").apply { mkdirs() },
                         selector = if (format == "mp3") mp3.selector else MP4_SELECTOR,
-                        label = label(idx),
+                        step = { step(idx, it) },
                         progressStart = 3 + idx * 67 / sources.size,
                         progressEnd = 3 + (idx + 1) * 67 / sources.size,
                         onProgress = onProgress
@@ -353,36 +355,49 @@ object MediaEngine {
 
             // 3) Cut and convert
             val clips = prepareClips(app, workDir, sources, raws, clipSecs, format, mp3, repeats) { pct ->
-                onProgress("Hazırlanıyor…", 70 + pct * 22 / 100)
+                onProgress(app.getString(R.string.step_preparing), 70 + pct * 22 / 100)
             }
 
             // 4) Join and repeat without re-encoding
             val finalFile = if (clips.size == 1 && repeats == 1) {
                 clips[0]
             } else {
-                onProgress(if (repeats > 1) "Tekrarlanıyor (${repeats}x)…" else "Birleştiriliyor…", 92)
+                onProgress(
+                    if (repeats > 1) app.getString(R.string.step_repeating, repeats) else app.getString(R.string.step_joining), 92
+                )
                 // Written twice: here and into Downloads
                 if (workDir.usableSpace < clips.sumOf { it.length() } * repeats * 2) {
-                    throw IOException("Telefonda yeterli boş depolama alanı yok.")
+                    throw FriendlyException(app.getString(R.string.error_space))
                 }
                 File(workDir, "final.$format").also { concatClips(app, workDir, clips, it, repeats) }
             }
             checkCanceled()
-            if (finalFile.length() <= 0L) throw IOException("Dosya oluşturulamadı.")
+            if (finalFile.length() <= 0L) throw IOException("empty output")
 
             // 5) Save
-            onProgress("Kütüphaneye kaydediliyor…", 97)
-            val firstTitle = metas.firstOrNull { it.title.isNotEmpty() }?.title ?: "Kuran kaydı"
-            val title = if (isMulti) "$firstTitle + ${sources.size - 1} video" else firstTitle
-            return saveToDownloads(
-                appContext = app,
-                srcFile = finalFile,
+            onProgress(app.getString(R.string.step_saving), 97)
+            val firstTitle = metas.firstOrNull { it.title.isNotEmpty() }?.title
+                ?: app.getString(R.string.default_title)
+            val title = if (isMulti) {
+                app.getString(R.string.title_and_more, firstTitle, sources.size - 1)
+            } else {
+                firstTitle
+            }
+            val mimeType = if (format == "mp3") "audio/mpeg" else "video/mp4"
+            val saved = saveToDownloads(app, TimeUtils.sanitizeFilename(title, repeats, format), mimeType) { out ->
+                copyTo(finalFile, out)
+            }
+            return DownloadOutput(
+                uri = saved.uri,
                 title = title,
-                displayName = TimeUtils.sanitizeFilename(title, repeats, format),
-                mimeType = if (format == "mp3") "audio/mpeg" else "video/mp4",
+                displayName = saved.displayName,
+                mimeType = mimeType,
+                sizeBytes = finalFile.length(),
                 estimatedDurationSec = clipSecs.sum() * repeats,
                 repeats = repeats
             )
+        } catch (e: Throwable) {
+            throw if (e.isStop()) e else friendlyError(app, e)
         } finally {
             workDir.deleteRecursively()
         }
@@ -413,7 +428,7 @@ object MediaEngine {
         url: String,
         itemDir: File,
         selector: String,
-        label: String,
+        step: (String) -> String,
         progressStart: Int,
         progressEnd: Int,
         onProgress: (String, Int) -> Unit
@@ -434,18 +449,19 @@ object MediaEngine {
                 .addOption("--merge-output-format", "mp4")
                 .addOption("-o", File(itemDir, "raw.%(ext)s").absolutePath)
             if (info != null) req.addOption("--load-info-json", info.file.absolutePath)
-            onProgress("${label}İndiriliyor…", if (progressStart > 3) progressStart else -1)
+            val status = step(app.getString(R.string.step_downloading))
+            onProgress(status, if (progressStart > 3) progressStart else -1)
             executeWatched(req, itemDir) { pct ->
-                onProgress("${label}İndiriliyor…", progressStart + pct * (progressEnd - progressStart) / 100)
+                onProgress(status, progressStart + pct * (progressEnd - progressStart) / 100)
             }
             return itemDir.listFiles()
                 ?.filter { it.extension !in listOf("part", "ytdl", "json") && it.length() > 0L }
                 ?.maxByOrNull { it.length() }
-                ?: throw IOException("İndirilen dosya bulunamadı.")
+                ?: throw IOException("no downloaded file")
         }
 
         return try {
-            withFallbacks(app, { onProgress("$label$it", -1) }) { alt ->
+            withFallbacks(app, { onProgress(step(it), -1) }) { alt ->
                 val info = if (alt) null else freshInfo(url)
                 try {
                     run(info, alt)
@@ -457,13 +473,13 @@ object MediaEngine {
                 }
             }
         } catch (e: Throwable) {
-            throw if (e.isStop()) e else mapFriendlyError(e)
+            throw if (e.isStop()) e else friendlyError(app, e)
         }
     }
 
     /** Runs yt-dlp, reports whole percentages and kills it when it goes silent. */
     private fun executeWatched(req: YoutubeDLRequest, itemDir: File, onPercent: (Int) -> Unit) {
-        val id = "kuran-${UUID.randomUUID()}"
+        val id = "job-${UUID.randomUUID()}"
         activeYtdlpDir.set(itemDir.absolutePath)
         activeYtdlpProcessId.set(id)
         val lastOutputMs = AtomicLong(SystemClock.elapsedRealtime())
@@ -654,7 +670,7 @@ object MediaEngine {
                 errors.append(line).append('\n')
             }
         }
-        if (code != 0) throw IOException("FFmpeg hatası ($code): ${errors.trim().take(240)}")
+        if (code != 0) throw IOException("FFmpeg failed ($code): ${errors.trim().take(240)}")
         onPercent?.invoke(100)
     }
 
@@ -697,117 +713,86 @@ object MediaEngine {
                 while (pos < size) {
                     checkCanceled()
                     val n = from.transferTo(pos, 8L * 1024L * 1024L, to)
-                    if (n <= 0L) throw IOException("Dosya yazılamadı.")
+                    if (n <= 0L) throw IOException("write failed")
                     pos += n
                 }
             }
         }
     }
 
-    private fun saveToDownloads(
-        appContext: Context,
-        srcFile: File,
-        title: String,
+    class SavedFile(val uri: Uri, val displayName: String)
+
+    /** Creates a file in Downloads/Ezberle and lets [write] fill it; nothing is left behind if that fails. */
+    fun saveToDownloads(
+        app: Context,
         displayName: String,
         mimeType: String,
-        estimatedDurationSec: Long,
-        repeats: Int
-    ): DownloadOutput {
-        val sizeBytes = srcFile.length()
-
+        write: (FileOutputStream) -> Unit
+    ): SavedFile {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = appContext.contentResolver
+            val resolver = app.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, displayName)
                 put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Kuran Tekrar")
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/${LibraryRepository.FOLDER}"
+                )
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("İndirilenler klasörüne kayıt başlatılamadı.")
-
+                ?: throw IOException("MediaStore insert failed")
             try {
-                val fd = resolver.openFileDescriptor(uri, "w") ?: throw IOException("Dosya yazılamadı.")
-                copyTo(srcFile, ParcelFileDescriptor.AutoCloseOutputStream(fd))
-
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-                resolver.update(uri, doneValues, null, null)
-                return DownloadOutput(
-                    uri = uri,
-                    title = title,
-                    displayName = displayName,
-                    mimeType = mimeType,
-                    sizeBytes = sizeBytes,
-                    estimatedDurationSec = estimatedDurationSec,
-                    repeats = repeats
-                )
+                val fd = resolver.openFileDescriptor(uri, "w") ?: throw IOException("write failed")
+                ParcelFileDescriptor.AutoCloseOutputStream(fd).use(write)
+                resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                return SavedFile(uri, displayName)
             } catch (err: Throwable) {
                 try {
                     resolver.delete(uri, null, null)
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                 }
                 throw err
             }
-        } else {
-            @Suppress("DEPRECATION")
-            val downloadsDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "Kuran Tekrar"
-            )
-            if (!downloadsDir.exists()) downloadsDir.mkdirs()
-
-            var destFile = File(downloadsDir, displayName)
-            var idx = 2
-            while (destFile.exists()) {
-                val stem = displayName.substringBeforeLast('.')
-                val ext = displayName.substringAfterLast('.')
-                destFile = File(downloadsDir, "$stem-$idx.$ext")
-                idx++
-            }
-
-            copyTo(srcFile, FileOutputStream(destFile))
-
-            MediaScannerConnection.scanFile(
-                appContext,
-                arrayOf(destFile.absolutePath),
-                arrayOf(mimeType),
-                null
-            )
-            val uri = FileProvider.getUriForFile(
-                appContext,
-                "${appContext.packageName}.fileprovider",
-                destFile
-            )
-            return DownloadOutput(
-                uri = uri,
-                title = title,
-                displayName = destFile.name,
-                mimeType = mimeType,
-                sizeBytes = sizeBytes,
-                estimatedDurationSec = estimatedDurationSec,
-                repeats = repeats
-            )
         }
+
+        @Suppress("DEPRECATION")
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            LibraryRepository.FOLDER
+        )
+        if (!dir.exists()) dir.mkdirs()
+        val stem = displayName.substringBeforeLast('.')
+        val ext = displayName.substringAfterLast('.')
+        val dest = generateSequence(1) { it + 1 }
+            .map { File(dir, if (it == 1) displayName else "$stem-$it.$ext") }
+            .first { !it.exists() }
+        try {
+            FileOutputStream(dest).use(write)
+        } catch (err: Throwable) {
+            dest.delete()
+            throw err
+        }
+        MediaScannerConnection.scanFile(app, arrayOf(dest.absolutePath), arrayOf(mimeType), null)
+        return SavedFile(FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", dest), dest.name)
     }
 
-    private fun mapFriendlyError(err: Throwable): Exception {
-        val raw = (err.message ?: "").lowercase()
+    /** Its message is written for the user, in the language of the app. */
+    class FriendlyException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+    private fun friendlyError(app: Context, err: Throwable): FriendlyException {
+        if (err is FriendlyException) return err
+        val raw = (err.message ?: "").lowercase(Locale.ROOT)
+        fun has(vararg parts: String) = parts.any { it in raw }
         val msg = when {
-            err is UserCanceledException -> "İndirme iptal edildi."
-            raw.contains("unable to resolve") || raw.contains("network") || raw.contains("timed out") ->
-                "İnternet bağlantısı kurulamadı. Bağlantını kontrol edip tekrar dene."
-            raw.contains("private video") || raw.contains("video unavailable") || raw.contains("members-only") ->
-                "Bu video herkese açık değil veya kaldırılmış."
-            raw.contains("no space left") || raw.contains("enospc") ->
-                "Telefonda yeterli boş depolama alanı yok."
-            raw.contains("sign in to confirm") ->
-                "YouTube geçici doğrulama istedi. Biraz bekleyip veya Wi-Fi/mobil veri değiştirip tekrar dene."
-            err is YoutubeDLException ->
-                "Video indirilemedi. Linkin doğru olduğundan emin olup tekrar dene."
-            else -> err.message?.take(160) ?: "İşlem tamamlanamadı. Lütfen tekrar dene."
+            has("no space left", "enospc") -> R.string.error_space
+            has("private video", "video unavailable", "members-only", "has been removed") -> R.string.error_unavailable
+            has("sign in to confirm") -> R.string.error_verify
+            has("unable to resolve", "failed to resolve", "network", "timed out", "no address associated") ->
+                R.string.error_network
+            err is YoutubeDLException -> R.string.error_download
+            else -> R.string.error_generic
         }
-        return Exception(msg, err)
+        return FriendlyException(app.getString(msg), err)
     }
 }

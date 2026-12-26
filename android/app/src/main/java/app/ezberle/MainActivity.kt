@@ -1,13 +1,15 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
@@ -25,8 +27,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -34,21 +38,24 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
-import com.yasemin.kurantekrar.databinding.ActivityMainBinding
-import com.yasemin.kurantekrar.databinding.ItemVideoSourceBinding
+import app.ezberle.databinding.ActivityMainBinding
+import app.ezberle.databinding.ItemVideoSourceBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -56,6 +63,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
@@ -71,12 +79,13 @@ class MainActivity : ComponentActivity() {
     private val videoItems = mutableListOf<VideoItemController>()
     private var libraryItems: List<LibraryItem> = emptyList()
 
-    // Media3 controller state (connected to KuranPlaybackService for screen-off playback)
+    // Media3 controller state (connected to PlaybackService for screen-off playback)
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
     private var pendingPlayRequest: Pair<LibraryItem, Boolean>? = null
     private var isOnScreen = false
     private var isPlayerOverlayOpen = false
+    private var reopenPlayer = false
     private var isUserSeeking = false
     private var progressLoopJob: Job? = null
     private var lastVideoWidth = 0
@@ -86,6 +95,7 @@ class MainActivity : ComponentActivity() {
     private val speeds = floatArrayOf(1.0f, 1.25f, 1.5f, 0.75f)
     private var speedIndex = 0
     private var askedNotifPermission = false
+    private val labels by lazy { TimeUtils.Labels(this) }
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -93,7 +103,18 @@ class MainActivity : ComponentActivity() {
         if (granted) {
             startDownloadPipeline()
         } else {
-            showError("Dosyayı kaydetmek için depolama izni gerekiyor.")
+            showError(getString(R.string.error_storage_permission))
+        }
+    }
+
+    private var importRequest: Pair<List<Uri>, String?>? = null
+    private val importPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startPendingImport()
+        } else {
+            Toast.makeText(this, R.string.error_storage_permission, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -123,6 +144,10 @@ class MainActivity : ComponentActivity() {
             updateProgressViews()
         }
 
+        override fun onPlayerError(error: PlaybackException) {
+            Toast.makeText(this@MainActivity, R.string.player_failed, Toast.LENGTH_LONG).show()
+        }
+
         override fun onRepeatModeChanged(repeatMode: Int) {
             syncLoopPill()
         }
@@ -149,12 +174,14 @@ class MainActivity : ComponentActivity() {
         setupGeneratorListeners()
         setupPlayerListeners()
 
-        // Start unified generator with 1 clean video card ready to go
-        addVideoCard(animate = false)
+        applyScreenShape()
+        if (savedInstanceState == null || !restoreForm(savedInstanceState)) addVideoCard(animate = false)
 
         observeDownloadState()
         observeLibraryItems()
-        handleIncomingIntent(intent)
+        observeImport()
+        // After a theme or language change the same intent comes back: it was handled already
+        if (savedInstanceState == null) handleIncomingIntent(intent)
         updateTotalDuration()
 
         // The list comes from a small local file: show it right away
@@ -194,7 +221,7 @@ class MainActivity : ComponentActivity() {
         isOnScreen = false
         stopProgressLoop()
         // Detach video surface cleanly when screen turns off / app goes to background —
-        // ExoPlayer inside KuranPlaybackService keeps playing audio uninterrupted!
+        // ExoPlayer inside PlaybackService keeps playing audio uninterrupted!
         mediaController?.clearVideoSurfaceView(binding.playerVideoSurface)
         super.onStop()
     }
@@ -216,9 +243,69 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyScreenShape()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_TAB, activeTab)
+        outState.putString(STATE_FORMAT, format)
+        outState.putString(STATE_REPEATS, binding.repeatInput.text.toString())
+        outState.putBoolean(STATE_PLAYER, isPlayerOverlayOpen)
+        videoItems.forEachIndexed { i, card -> outState.putStringArray("$STATE_CARD$i", card.saveState()) }
+    }
+
+    /** Android recreates the screen for a new theme or language; half-filled forms survive that. */
+    private fun restoreForm(state: Bundle): Boolean {
+        val cards = (0 until MAX_VIDEOS).mapNotNull { state.getStringArray("$STATE_CARD$it") }
+        if (cards.isEmpty()) return false
+        cards.forEach { addVideoCard(animate = false).restoreState(it) }
+        state.getString(STATE_FORMAT)?.let { setFormat(it) }
+        binding.repeatInput.setText(state.getString(STATE_REPEATS))
+        setMainTab(state.getInt(STATE_TAB))
+        reopenPlayer = state.getBoolean(STATE_PLAYER)
+        return true
+    }
+
+    /** Wide windows keep a readable column; on short ones the player shows art and controls side by side. */
+    private fun applyScreenShape() {
+        val config = resources.configuration
+        val density = resources.displayMetrics.density
+        val extraDp = ((config.screenWidthDp - MAX_CONTENT_DP) / 2).coerceAtLeast(0)
+        val side = (extraDp * density).toInt()
+        binding.mainColumn.setPadding(side, 0, side, 0)
+
+        val sideBySide = config.screenHeightDp < 520 && config.screenWidthDp > config.screenHeightDp
+        val overlaySide = ((if (sideBySide) 20 else 20 + extraDp) * density).toInt()
+        binding.playerOverlay.setPadding(
+            overlaySide, binding.playerOverlay.paddingTop, overlaySide,
+            ((if (sideBySide) 8 else 22) * density).toInt()
+        )
+        binding.playerBody.orientation = if (sideBySide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        binding.playerMedia.layoutParams = if (sideBySide) {
+            LinearLayout.LayoutParams(0, match, 1f).apply { marginEnd = (20 * density).toInt() }
+        } else {
+            LinearLayout.LayoutParams(match, 0, 1f).apply {
+                topMargin = (14 * density).toInt()
+                bottomMargin = topMargin
+            }
+        }
+        binding.playerControls.layoutParams =
+            if (sideBySide) LinearLayout.LayoutParams(0, wrap, 1.3f) else LinearLayout.LayoutParams(match, wrap)
+        val art = ((if (config.screenHeightDp < 640) 120 else 184) * density).toInt()
+        binding.playerArt.layoutParams = binding.playerArt.layoutParams.apply { width = art; height = art }
+    }
+
     private fun applyEdgeInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+            val sys = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime() or
+                    WindowInsetsCompat.Type.displayCutout()
+            )
             view.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             insets
         }
@@ -284,7 +371,45 @@ class MainActivity : ComponentActivity() {
         binding.tabLibraryBtn.setOnClickListener { setMainTab(TAB_LIBRARY) }
         binding.tabCreateBtn.setOnClickListener { setMainTab(TAB_CREATE) }
         binding.emptyCreateBtn.setOnClickListener { setMainTab(TAB_CREATE) }
+        binding.aboutBtn.setOnClickListener { showAbout() }
+        binding.tabLibraryBtn.isSelected = true
+        binding.formatMp3Btn.isSelected = true
+        listOf(
+            binding.tabLibraryBtn, binding.tabCreateBtn, binding.emptyCreateBtn, binding.addVideoBtn,
+            binding.formatMp3Btn, binding.formatMp4Btn, binding.downloadBtn, binding.repeatMinusBtn,
+            binding.repeatPlusBtn, binding.statusActionBtn, binding.aboutBtn, binding.miniPlayPauseBtn,
+            binding.miniCloseBtn, binding.playerCollapseBtn, binding.playerMoreBtn, binding.playerPrevBtn,
+            binding.playerPlayPauseBtn, binding.playerNextBtn, binding.playerBack15Btn, binding.playerFwd15Btn,
+            binding.playerLoopBtn, binding.playerSpeedBtn, binding.playerShareBtn
+        ).forEach { announceAsButton(it) }
         binding.libraryProgressBanner.setOnClickListener { setMainTab(TAB_CREATE) }
+    }
+
+    /** The controls are plain views; screen readers should still call them buttons. */
+    private fun announceAsButton(view: View) {
+        ViewCompat.setAccessibilityDelegate(view, object : AccessibilityDelegateCompat() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = Button::class.java.name
+            }
+        })
+    }
+
+    private fun showAbout() {
+        @Suppress("DEPRECATION")
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        AlertDialog.Builder(this)
+            .setTitle(R.string.app_name)
+            .setMessage(getString(R.string.about_message, version))
+            .setPositiveButton(R.string.action_close, null)
+            .setNeutralButton(R.string.about_updates) { _, _ ->
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_URL)))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(this, R.string.no_browser, Toast.LENGTH_SHORT).show()
+                }
+            }
+            .show()
     }
 
     private fun setMainTab(tab: Int) {
@@ -304,19 +429,25 @@ class MainActivity : ComponentActivity() {
         } else {
             binding.createPage.visibility = View.GONE
             showSmooth(binding.libraryPage)
-            updateLibraryBannerFromState(DownloadForegroundService.state.value)
+            updateLibraryBanner()
         }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
-        if (intent.getBooleanExtra(KuranPlaybackService.EXTRA_OPEN_PLAYER, false)) {
-            intent.removeExtra(KuranPlaybackService.EXTRA_OPEN_PLAYER)
+        if (intent.getBooleanExtra(PlaybackService.EXTRA_OPEN_PLAYER, false)) {
+            intent.removeExtra(PlaybackService.EXTRA_OPEN_PLAYER)
             if (mediaController?.currentMediaItem != null) {
                 openPlayerOverlay()
             } else {
                 ensureMediaControllerConnected()
             }
+            return
+        }
+
+        val media = LibraryImporter.sharedMedia(intent)
+        if (media.isNotEmpty()) {
+            confirmImport(media, intent.getStringExtra(LibraryImporter.EXTRA_LIBRARY))
             return
         }
 
@@ -338,7 +469,7 @@ class MainActivity : ComponentActivity() {
 
     private fun ensureMediaControllerConnected() {
         if (mediaController != null || controllerFuture != null) return
-        val token = SessionToken(this, ComponentName(this, KuranPlaybackService::class.java))
+        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         val future = MediaController.Builder(this, token).buildAsync()
         controllerFuture = future
         future.addListener(
@@ -351,6 +482,8 @@ class MainActivity : ComponentActivity() {
                         pendingPlayRequest = null
                         startPlaybackOnController(controller, item, openFull)
                     }
+                    if (reopenPlayer && controller.currentMediaItem != null) openPlayerOverlay()
+                    reopenPlayer = false
                     syncPlayerUi()
                     syncLoopPill()
                     attachVideoSurfaceIfNeeded()
@@ -430,7 +563,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildMediaItem(item: LibraryItem): MediaItem {
         val subtitle = buildString {
-            append(if (item.isVideo) "MP4 Video" else "MP3 Ses")
+            append(getString(if (item.isVideo) R.string.media_video else R.string.media_audio))
             if (item.repeats > 1) append(" · ${item.repeats}x")
         }
         val metadata = MediaMetadata.Builder()
@@ -603,13 +736,9 @@ class MainActivity : ComponentActivity() {
             speedIndex = (speedIndex + 1) % speeds.size
             val spd = speeds[speedIndex]
             c.playbackParameters = PlaybackParameters(spd)
-            val label = when (spd) {
-                1.0f -> "1x"
-                1.25f -> "1,25x"
-                1.5f -> "1,5x"
-                else -> "0,75x"
-            }
+            val label = "${TimeUtils.formatDecimal(spd.toDouble(), 2, labels.locale)}x"
             binding.playerSpeedBtn.text = label
+            binding.playerSpeedBtn.contentDescription = getString(R.string.player_speed, label)
             binding.playerSpeedBtn.setBackgroundResource(
                 if (spd != 1.0f) R.drawable.bg_pill_active else R.drawable.bg_pill
             )
@@ -679,7 +808,7 @@ class MainActivity : ComponentActivity() {
         val item = currentLibraryItem()
         val title = item?.title
             ?: activeMedia?.mediaMetadata?.title?.toString()
-            ?: "Kuran kaydı"
+            ?: getString(R.string.default_title)
         val isVideo = item?.isVideo == true
 
         // Mini-player update
@@ -689,6 +818,9 @@ class MainActivity : ComponentActivity() {
         binding.miniTitle.text = title
         binding.miniIconWrap.setBackgroundResource(if (isVideo) R.drawable.bg_circle_sage else R.drawable.bg_circle_blush)
         binding.miniIcon.setImageResource(if (isVideo) R.drawable.ic_video else R.drawable.ic_audio)
+        val playPause = getString(if (isPlaying) R.string.action_pause else R.string.action_play)
+        binding.miniPlayPauseBtn.contentDescription = playPause
+        binding.playerPlayPauseBtn.contentDescription = playPause
         binding.miniPlayPauseIcon.setImageResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
 
         // Full player update
@@ -706,8 +838,8 @@ class MainActivity : ComponentActivity() {
 
         val metaParts = mutableListOf<String>()
         if (item != null) {
-            if (item.repeats > 1) metaParts.add("${item.repeats} tekrar")
-            if (item.sizeBytes > 0L) metaParts.add(TimeUtils.formatSize(item.sizeBytes))
+            if (item.repeats > 1) metaParts.add(resources.getQuantityString(R.plurals.repeat_count, item.repeats, item.repeats))
+            if (item.sizeBytes > 0L) metaParts.add(TimeUtils.formatSize(item.sizeBytes, labels.locale))
         }
         binding.playerMeta.text = metaParts.joinToString(" · ")
         binding.playerMeta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
@@ -740,8 +872,8 @@ class MainActivity : ComponentActivity() {
         binding.miniProgressBar.progress = frac
         val elapsedStr = TimeUtils.formatClock(pos / 1000L)
         val totalStr = if (dur > 0L) TimeUtils.formatClock(dur / 1000L) else "—"
-        val bgTag = if (c.isPlaying) " · Arka planda çalar" else " · Duraklatıldı"
-        binding.miniSubtitle.text = "$elapsedStr / $totalStr$bgTag"
+        val status = getString(if (c.isPlaying) R.string.player_playing else R.string.player_paused)
+        binding.miniSubtitle.text = "$elapsedStr / $totalStr · $status"
 
         if (isPlayerOverlayOpen && !isUserSeeking) {
             binding.playerSeekBar.progress = frac
@@ -751,7 +883,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showLibraryItemMenu(item: LibraryItem) {
-        val options = arrayOf("Oynat", "Adını değiştir", "Paylaş", "Sil")
+        val options = arrayOf(
+            getString(R.string.action_play),
+            getString(R.string.action_rename),
+            getString(R.string.action_share),
+            getString(R.string.action_delete)
+        )
         AlertDialog.Builder(this)
             .setTitle(item.title)
             .setItems(options) { _, which ->
@@ -778,9 +915,9 @@ class MainActivity : ComponentActivity() {
             addView(input)
         }
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Adını değiştir")
+            .setTitle(R.string.action_rename)
             .setView(box)
-            .setPositiveButton("Kaydet") { _, _ ->
+            .setPositiveButton(R.string.action_save) { _, _ ->
                 val newTitle = input.text.toString().trim()
                 if (newTitle.isNotEmpty() && newTitle != item.title) {
                     lifecycleScope.launch(Dispatchers.IO) {
@@ -788,7 +925,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            .setNegativeButton("Vazgeç", null)
+            .setNegativeButton(R.string.action_cancel, null)
             .create()
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
         dialog.show()
@@ -799,17 +936,18 @@ class MainActivity : ComponentActivity() {
 
     private fun confirmDeleteItem(item: LibraryItem) {
         AlertDialog.Builder(this)
-            .setTitle("Kayıt silinsin mi?")
-            .setMessage("\"${item.title}\" telefondan ve kütüphaneden silinecek.")
-            .setPositiveButton("Sil") { _, _ ->
+            .setTitle(R.string.delete_title)
+            .setMessage(getString(R.string.delete_message, item.title))
+            .setPositiveButton(R.string.action_delete) { _, _ ->
                 if (mediaController?.currentMediaItem?.mediaId == item.uriString) {
                     stopAndDismissPlayer()
                 }
-                lifecycleScope.launch(Dispatchers.IO) {
-                    LibraryRepository.deleteItem(applicationContext, item)
+                lifecycleScope.launch {
+                    val deleted = withContext(Dispatchers.IO) { LibraryRepository.deleteItem(applicationContext, item) }
+                    if (!deleted) Toast.makeText(this@MainActivity, R.string.delete_failed, Toast.LENGTH_LONG).show()
                 }
             }
-            .setNegativeButton("Vazgeç", null)
+            .setNegativeButton(R.string.action_cancel, null)
             .show()
     }
 
@@ -821,9 +959,9 @@ class MainActivity : ComponentActivity() {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(shareIntent, "Paylaş"))
+            startActivity(Intent.createChooser(shareIntent, getString(R.string.action_share)))
         } catch (_: Throwable) {
-            Toast.makeText(this, "Dosya paylaşılamadı.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.share_failed, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -850,7 +988,7 @@ class MainActivity : ComponentActivity() {
     private fun setupGeneratorListeners() {
         binding.addVideoBtn.setOnClickListener {
             if (videoItems.size >= MAX_VIDEOS) {
-                Toast.makeText(this, "En fazla $MAX_VIDEOS video eklenebilir", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.max_videos, MAX_VIDEOS), Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             DownloadForegroundService.clearTerminalState()
@@ -935,15 +1073,19 @@ class MainActivity : ComponentActivity() {
     private fun refreshVideoCardHeaders() {
         val isMulti = videoItems.size > 1
         videoItems.forEachIndexed { idx, ctrl ->
-            ctrl.itemBinding.itemLabel.text = if (isMulti) "Video ${idx + 1}" else "YouTube linki"
+            ctrl.itemBinding.itemLabel.text = if (isMulti) {
+                getString(R.string.video_number, idx + 1)
+            } else {
+                getString(R.string.youtube_link)
+            }
             ctrl.itemBinding.itemDragHandle.visibility = if (isMulti) View.VISIBLE else View.GONE
             ctrl.itemBinding.itemRemoveBtn.visibility = View.VISIBLE
             ctrl.itemBinding.itemModeFullBtn.text = getString(
-                if (isMulti) R.string.mode_full_short else R.string.mode_full
+                if (isMulti || resources.configuration.fontScale > 1.3f) R.string.mode_full_short else R.string.mode_full
             )
         }
         binding.addVideoBtn.visibility = if (videoItems.size < MAX_VIDEOS) View.VISIBLE else View.GONE
-        binding.repeatLabel.text = if (isMulti) getString(R.string.label_repeats_multi) else "Kaç tekrar"
+        binding.repeatLabel.setText(if (isMulti) R.string.label_repeats_multi else R.string.label_repeats)
     }
 
     /**
@@ -1079,7 +1221,7 @@ class MainActivity : ComponentActivity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
         if (clipText.isNullOrBlank()) {
-            Toast.makeText(this, "Panoda link yok", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.clipboard_empty, Toast.LENGTH_SHORT).show()
             return null
         }
         return TimeUtils.extractYoutubeUrl(clipText) ?: clipText
@@ -1088,6 +1230,7 @@ class MainActivity : ComponentActivity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun setupRepeatStepper(button: View, delta: Int) {
         var holdJob: Job? = null
+        button.setOnClickListener { adjustRepeat(delta) } // screen readers and keyboards; touch is handled below
         button.setOnTouchListener { v, ev ->
             if (!v.isEnabled && ev.actionMasked == MotionEvent.ACTION_DOWN) return@setOnTouchListener true
             when (ev.actionMasked) {
@@ -1161,14 +1304,18 @@ class MainActivity : ComponentActivity() {
         second: TextView,
         secondSelected: Boolean
     ) {
-        val targetX = if (secondSelected) indicator.width.toFloat() else 0f
         indicator.animate().cancel()
-        indicator.animate()
-            .translationX(targetX)
-            .setDuration(140L)
-            .setInterpolator(easeOut)
-            .start()
+        // Before the first layout the width is unknown; the layout listener places the pill then
+        if (indicator.width > 0) {
+            indicator.animate()
+                .translationX(if (secondSelected) indicator.width.toFloat() else 0f)
+                .setDuration(140L)
+                .setInterpolator(easeOut)
+                .start()
+        }
 
+        first.isSelected = !secondSelected
+        second.isSelected = secondSelected
         val activeColor = ContextCompat.getColor(this, R.color.rose_primary)
         val secondary = ContextCompat.getColor(this, R.color.ink_secondary)
         if (!secondSelected) {
@@ -1201,10 +1348,12 @@ class MainActivity : ComponentActivity() {
         val onePass = getOnePassSeconds()
         val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
         val formatted = if (onePass != null && repeats != null && repeats >= 1) {
-            TimeUtils.formatTotalDuration(onePass * repeats)
+            TimeUtils.formatTotalDuration(onePass * repeats, labels)
         } else {
             null
         }
+        binding.totalDurationText.contentDescription =
+            getString(R.string.total_duration, formatted ?: getString(R.string.dash))
         if (formatted == null) {
             binding.totalDurationText.text = getString(R.string.dash)
             binding.totalDurationText.setTextColor(ContextCompat.getColor(this, R.color.ink_muted))
@@ -1218,12 +1367,14 @@ class MainActivity : ComponentActivity() {
         val isMulti = videoItems.size > 1
         val specs = mutableListOf<VideoSourceSpec>()
         for ((idx, item) in videoItems.withIndex()) {
-            val prefix = if (isMulti) "Video ${idx + 1} için " else ""
+            fun fail(message: String): List<VideoSourceSpec>? {
+                showError(if (isMulti) getString(R.string.error_for_video, idx + 1, message) else message)
+                return null
+            }
             val url = TimeUtils.extractYoutubeUrl(item.getRawUrl())
             if (url == null) {
-                showError("${prefix}geçerli bir YouTube video linki yapıştır.")
                 item.itemBinding.itemUrlInput.requestFocus()
-                return null
+                return fail(getString(R.string.error_link))
             }
             val isRange = item.itemMode == "range"
             var startSec = 0L
@@ -1232,17 +1383,14 @@ class MainActivity : ComponentActivity() {
                 val s = TimeUtils.parseClockLenient(item.itemBinding.itemStartInput.text?.toString())
                 val e = TimeUtils.parseClockLenient(item.itemBinding.itemEndInput.text?.toString())
                 if (s == null || e == null) {
-                    showError("${prefix}dakika aralığını 00:00 biçiminde gir.")
-                    return null
+                    return fail(getString(R.string.error_range_format))
                 }
                 if (e <= s) {
-                    showError("${prefix}bitiş süresi başlangıçtan büyük olmalıdır.")
-                    return null
+                    return fail(getString(R.string.error_range_order))
                 }
                 val dur = item.durationSec
                 if (dur != null && e > dur) {
-                    showError("${prefix}bitiş süresi video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
-                    return null
+                    return fail(getString(R.string.error_range_length, TimeUtils.formatClock(dur)))
                 }
                 startSec = s
                 endSec = e
@@ -1262,7 +1410,7 @@ class MainActivity : ComponentActivity() {
     private fun validateAndLaunchDownload() {
         val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
         if (repeats == null || repeats !in 1..500) {
-            showError("Tekrar sayısı 1 ile 500 arasında olmalıdır.")
+            showError(getString(R.string.error_repeats, 500))
             binding.repeatInput.requestFocus()
             return
         }
@@ -1270,17 +1418,11 @@ class MainActivity : ComponentActivity() {
 
         requestNotificationPermissionOnce()
 
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                return
-            }
+        if (hasLegacyStorageAccess()) {
+            startDownloadPipeline()
+        } else {
+            legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
-        startDownloadPipeline()
     }
 
     private fun startDownloadPipeline() {
@@ -1304,24 +1446,73 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 DownloadForegroundService.state.collect { st ->
                     renderDownloadState(st)
-                    updateLibraryBannerFromState(st)
+                    updateLibraryBanner()
                 }
             }
         }
     }
 
-    private fun updateLibraryBannerFromState(st: JobState) {
-        if (activeTab == TAB_LIBRARY && st is JobState.Running) {
-            binding.libraryProgressText.text = st.statusText
-            val pct = st.progressPct.coerceIn(0, 100)
-            binding.libraryProgressPct.text = if (st.progressPct < 0) "" else "%$pct"
-            binding.libraryProgressBar.isIndeterminate = st.progressPct < 0
-            if (st.progressPct >= 0) binding.libraryProgressBar.setProgress(pct, true)
-            binding.libraryProgressBanner.visibility = View.VISIBLE
-        } else {
+    /** One strip above the library for whatever runs in the background: an import or a download. */
+    private fun updateLibraryBanner() {
+        val importing = LibraryImporter.state.value as? ImportState.Running
+        val download = DownloadForegroundService.state.value as? JobState.Running
+        if (activeTab != TAB_LIBRARY || (importing == null && download == null)) {
             binding.libraryProgressBanner.visibility = View.GONE
+            return
+        }
+        val pct = if (importing != null) (importing.index - 1) * 100 / importing.total else download!!.progressPct
+        binding.libraryProgressText.text =
+            importing?.let { getString(R.string.import_running, it.index, it.total) } ?: download?.statusText
+        binding.libraryProgressHint.setText(if (importing != null) R.string.import_hint else R.string.download_bg_hint)
+        binding.libraryProgressPct.text = if (pct < 0) "" else getString(R.string.percent, pct)
+        binding.libraryProgressBar.isIndeterminate = pct < 0
+        if (pct >= 0) binding.libraryProgressBar.setProgress(pct, true)
+        binding.libraryProgressBanner.visibility = View.VISIBLE
+    }
+
+    private fun confirmImport(media: List<Uri>, libraryJson: String?) {
+        setMainTab(TAB_LIBRARY)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.import_title)
+            .setMessage(resources.getQuantityString(R.plurals.import_message, media.size, media.size))
+            .setPositiveButton(R.string.action_add) { _, _ ->
+                importRequest = media to libraryJson
+                if (hasLegacyStorageAccess()) {
+                    startPendingImport()
+                } else {
+                    importPermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            }
+            .setNegativeButton(R.string.action_cancel, null)
+            .show()
+    }
+
+    private fun startPendingImport() {
+        importRequest?.let { (media, json) -> LibraryImporter.start(this, media, json) }
+        importRequest = null
+    }
+
+    private fun observeImport() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LibraryImporter.state.collect { st ->
+                    updateLibraryBanner()
+                    if (st !is ImportState.Done) return@collect
+                    LibraryImporter.clearResult()
+                    val parts = mutableListOf(resources.getQuantityString(R.plurals.import_done, st.added, st.added))
+                    if (st.failed > 0) {
+                        parts.add(resources.getQuantityString(R.plurals.import_failed, st.failed, st.failed))
+                    }
+                    Toast.makeText(this@MainActivity, parts.joinToString(", "), Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
+
+    /** Only Android 9 and older ask before an app writes to Downloads. */
+    private fun hasLegacyStorageAccess() = Build.VERSION.SDK_INT > Build.VERSION_CODES.P ||
+        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+        PackageManager.PERMISSION_GRANTED
 
     private fun renderDownloadState(st: JobState) {
         when (st) {
@@ -1344,7 +1535,7 @@ class MainActivity : ComponentActivity() {
 
                 binding.downloadProgressBox.visibility = View.VISIBLE
                 val pct = st.progressPct.coerceIn(0, 100)
-                binding.downloadProgressPct.text = if (st.progressPct < 0) "" else "%$pct"
+                binding.downloadProgressPct.text = if (st.progressPct < 0) "" else getString(R.string.percent, pct)
                 binding.downloadProgressBar.isIndeterminate = st.progressPct < 0
                 if (st.progressPct >= 0) binding.downloadProgressBar.setProgress(pct, true)
 
@@ -1373,9 +1564,11 @@ class MainActivity : ComponentActivity() {
                 binding.statusRow.visibility = View.VISIBLE
                 binding.statusText.visibility = View.VISIBLE
                 binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.ink_secondary))
-                binding.statusText.text = "Kütüphanem'e kaydedildi (${TimeUtils.formatSize(st.sizeBytes)})"
+                binding.statusText.text = 
+                    getString(R.string.saved_to_library, TimeUtils.formatSize(st.sizeBytes, labels.locale))
 
                 binding.statusActionBtn.visibility = View.VISIBLE
+                revealStatus()
                 binding.statusActionBtn.text = getString(R.string.library_listen_btn)
                 binding.statusActionBtn.setTextColor(ContextCompat.getColor(this, R.color.rose_primary))
                 binding.statusActionBtn.paintFlags = binding.statusActionBtn.paintFlags or Paint.UNDERLINE_TEXT_FLAG
@@ -1401,12 +1594,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** The status line sits below the button, often under the edge of the screen. */
+    private fun revealStatus() {
+        binding.createPage.post { binding.createPage.smoothScrollTo(0, binding.createCard.bottom) }
+    }
+
     private fun showError(msg: String) {
         binding.statusRow.visibility = View.VISIBLE
         binding.statusText.visibility = View.VISIBLE
         binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.danger))
         binding.statusText.text = msg
         binding.statusActionBtn.visibility = View.GONE
+        revealStatus()
     }
 
     private fun simpleWatcher(onAfter: () -> Unit): TextWatcher = object : TextWatcher {
@@ -1452,6 +1651,9 @@ class MainActivity : ComponentActivity() {
         private var itemFetchJob: Job? = null
         private var suppress = false
 
+        /** The user set the range, so a late answer from YouTube must not reset it. */
+        private var rangeEdited = false
+
         init {
             itemBinding.itemModeSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
                 val innerW = (container.width - container.paddingLeft - container.paddingRight) / 2
@@ -1485,6 +1687,7 @@ class MainActivity : ComponentActivity() {
                         itemFetchJob?.cancel()
                         lastUrl = null
                         durationSec = null
+                        rangeEdited = false
                         hideSmooth(itemBinding.itemMetaRow)
                         itemBinding.itemRangeSlider.visibility = View.GONE
                         updateTotalDuration()
@@ -1501,6 +1704,7 @@ class MainActivity : ComponentActivity() {
 
             itemBinding.itemStartInput.addTextChangedListener(simpleWatcher {
                 if (suppress) return@simpleWatcher
+                rangeEdited = true
                 DownloadForegroundService.clearTerminalState()
                 val s = TimeUtils.parseClockLenient(itemBinding.itemStartInput.text?.toString())
                 val dur = durationSec
@@ -1528,6 +1732,7 @@ class MainActivity : ComponentActivity() {
 
             itemBinding.itemEndInput.addTextChangedListener(simpleWatcher {
                 if (suppress) return@simpleWatcher
+                rangeEdited = true
                 DownloadForegroundService.clearTerminalState()
                 val e = TimeUtils.parseClockLenient(itemBinding.itemEndInput.text?.toString())
                 val dur = durationSec
@@ -1556,6 +1761,7 @@ class MainActivity : ComponentActivity() {
 
             itemBinding.itemRangeSlider.onRangeChanged = { s, e, fromUser ->
                 if (fromUser && !suppress) {
+                    rangeEdited = true
                     DownloadForegroundService.clearTerminalState()
                     suppress = true
                     itemBinding.itemStartInput.setText(TimeUtils.formatClock(s))
@@ -1595,6 +1801,24 @@ class MainActivity : ComponentActivity() {
                     input.setSelection(pos.coerceIn(0, input.text.length))
                 }
             })
+        }
+
+        fun saveState(): Array<String> = arrayOf(
+            getRawUrl(),
+            itemMode,
+            itemBinding.itemStartInput.text.toString(),
+            itemBinding.itemEndInput.text.toString()
+        )
+
+        fun restoreState(state: Array<String>) {
+            val (url, mode, start, end) = state
+            suppress = true
+            itemBinding.itemStartInput.setText(start)
+            itemBinding.itemEndInput.setText(end)
+            suppress = false
+            if (url.isNotEmpty()) setUrl(url)
+            rangeEdited = end.isNotEmpty()
+            switchItemMode(mode)
         }
 
         fun getRawUrl(): String = itemBinding.itemUrlInput.text?.toString()?.trim().orEmpty()
@@ -1672,10 +1896,16 @@ class MainActivity : ComponentActivity() {
                 itemBinding.itemRangeSlider.visibility = View.GONE
                 return
             }
+            val typed = if (!rangeEdited) null else {
+                TimeUtils.parseClockLenient(itemBinding.itemStartInput.text?.toString()) to
+                    TimeUtils.parseClockLenient(itemBinding.itemEndInput.text?.toString())
+            }
+            val (start, end) = TimeUtils.clampRange(typed?.first, typed?.second, dur)
             suppress = true
             itemBinding.itemRangeSlider.setDuration(dur)
-            itemBinding.itemStartInput.setText(TimeUtils.formatClock(0L))
-            itemBinding.itemEndInput.setText(TimeUtils.formatClock(dur))
+            itemBinding.itemRangeSlider.setRange(start, end)
+            itemBinding.itemStartInput.setText(TimeUtils.formatClock(start))
+            itemBinding.itemEndInput.setText(TimeUtils.formatClock(end))
             itemBinding.itemRangeSlider.visibility = View.VISIBLE
             suppress = false
         }
@@ -1683,9 +1913,11 @@ class MainActivity : ComponentActivity() {
         private fun scheduleItemFetch(url: String) {
             if (url == lastUrl) return
             itemFetchJob?.cancel()
+            if (lastUrl != null) rangeEdited = false // a different video
             lastUrl = url
+            durationSec = null
 
-            itemBinding.itemTitleText.text = "Video bilgisi alınıyor…"
+            itemBinding.itemTitleText.setText(R.string.info_loading)
             itemBinding.itemDurationText.text = "…"
             showSmooth(itemBinding.itemMetaRow)
 
@@ -1698,14 +1930,15 @@ class MainActivity : ComponentActivity() {
                     }
                     if (lastUrl != url) return@launch
                     durationSec = meta.durationSec
-                    itemBinding.itemTitleText.text = meta.title.ifEmpty { "YouTube videosu" }
+                    itemBinding.itemTitleText.text = meta.title.ifEmpty { getString(R.string.youtube_video) }
                     itemBinding.itemDurationText.text = meta.durationSec?.let { TimeUtils.formatClock(it) } ?: "—"
                     showSmooth(itemBinding.itemMetaRow)
                     meta.durationSec?.let { syncItemSlider(it) }
                     updateTotalDuration()
                 } catch (e: Throwable) {
                     if (lastUrl != url || e is CancellationException) return@launch
-                    hideSmooth(itemBinding.itemMetaRow)
+                    itemBinding.itemTitleText.setText(R.string.info_failed)
+                    itemBinding.itemDurationText.setText(R.string.dash)
                 }
             }
         }
@@ -1722,5 +1955,13 @@ class MainActivity : ComponentActivity() {
         private const val TAB_LIBRARY = 0
         private const val TAB_CREATE = 1
         private const val MAX_VIDEOS = 10
+        private const val MAX_CONTENT_DP = 640
+        private const val RELEASES_URL = "https://github.com/Akifulutas/youtube-tekrar/releases"
+
+        private const val STATE_TAB = "tab"
+        private const val STATE_FORMAT = "format"
+        private const val STATE_REPEATS = "repeats"
+        private const val STATE_PLAYER = "player"
+        private const val STATE_CARD = "card_"
     }
 }

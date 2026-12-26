@@ -1,4 +1,4 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import android.content.Context
 import android.view.LayoutInflater
@@ -6,7 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import androidx.core.content.ContextCompat
-import com.yasemin.kurantekrar.databinding.ItemLibraryBinding
+import app.ezberle.databinding.ItemLibraryBinding
 
 class LibraryAdapter(
     private val context: Context,
@@ -15,6 +15,7 @@ class LibraryAdapter(
     private val onMoreClick: (LibraryItem) -> Unit
 ) : BaseAdapter() {
 
+    private val labels = TimeUtils.Labels(context)
     private val inflater = LayoutInflater.from(context)
     private var items: List<LibraryItem> = emptyList()
     private var currentUri: String? = null
@@ -81,10 +82,10 @@ class LibraryAdapter(
 
         val metaParts = mutableListOf<String>()
         if (item.durationSec > 0L) {
-            TimeUtils.formatTotalDuration(item.durationSec)?.let { metaParts.add(it) }
+            TimeUtils.formatTotalDuration(item.durationSec, labels)?.let { metaParts.add(it) }
         }
         if (item.sizeBytes > 0L) {
-            metaParts.add(TimeUtils.formatSize(item.sizeBytes))
+            metaParts.add(TimeUtils.formatSize(item.sizeBytes, labels.locale))
         }
         if (item.repeats > 1) {
             metaParts.add("${item.repeats}x")
@@ -94,6 +95,9 @@ class LibraryAdapter(
         }
         binding.libMetaText.text = metaParts.joinToString(" · ")
 
+        binding.libIconWrap.contentDescription = context.getString(
+            if (isActive && isPlaying) R.string.action_pause else R.string.action_play
+        )
         binding.libItemCard.setOnClickListener { onItemClick(item, position) }
         binding.libIconWrap.setOnClickListener { onIconClick(item, position) }
         binding.libMoreBtn.setOnClickListener { onMoreClick(item) }

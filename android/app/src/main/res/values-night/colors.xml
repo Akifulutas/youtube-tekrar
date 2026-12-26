@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#1B1415</color>
+    <color name="surface">#271D1E</color>
+    <color name="surface_elevated">#2B2122</color>
+    <color name="surface_muted">#33282A</color>
+    <color name="surface_blush">#43292C</color>
+
+    <color name="rose_primary">#E8A3A9</color>
+    <color name="rose_fill">#A5505A</color>
+    <color name="rose_accent">#9E6067</color>
+    <color name="rose_ripple">#33E8A3A9</color>
+
+    <color name="gold_accent">#A88A55</color>
+    <color name="border">#43353A</color>
+    <color name="border_strong">#6B5840</color>
+
+    <color name="sage">#A6C6A2</color>
+    <color name="sage_fill">#527150</color>
+    <color name="sage_soft">#2C3A2B</color>
+
+    <color name="ink">#F6EBE4</color>
+    <color name="ink_secondary">#CDB6B3</color>
+    <color name="ink_muted">#AE9593</color>
+
+    <color name="danger">#FF9A98</color>
+    <color name="on_fill">#FFFDF8</color>
+    <color name="video_bg">#0E0A0A</color>
+</resources>

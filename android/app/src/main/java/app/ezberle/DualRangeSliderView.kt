@@ -1,4 +1,4 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import android.animation.ValueAnimator
 import android.content.Context
@@ -36,19 +36,19 @@ class DualRangeSliderView @JvmOverloads constructor(
     private val touchSlopRadiusPx = 28f * density
 
     private val trackBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFF2E7D8.toInt()
+        color = context.getColor(R.color.surface_muted)
         style = Paint.Style.FILL
     }
     private val trackFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF8C3E46.toInt()
+        color = context.getColor(R.color.rose_primary)
         style = Paint.Style.FILL
     }
     private val thumbFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFDF8.toInt()
+        color = context.getColor(R.color.surface)
         style = Paint.Style.FILL
     }
     private val thumbStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF8C3E46.toInt()
+        color = context.getColor(R.color.rose_primary)
         style = Paint.Style.STROKE
         strokeWidth = thumbStrokePx
     }

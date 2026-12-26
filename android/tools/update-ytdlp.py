@@ -23,7 +23,7 @@ PHONE_PYTHON = (3, 12)  # youtubedl-android 0.18.1 içindeki Python
 REPO = "yt-dlp/yt-dlp"
 MAIN = Path(__file__).resolve().parent.parent / "app/src/main"
 TARGET = MAIN / "res/raw/ytdlp"
-ENGINE = MAIN / "java/com/yasemin/kurantekrar/MediaEngine.kt"
+ENGINE = MAIN / "java/app/ezberle/MediaEngine.kt"
 EXTRACTORS = {"__init__", "common", "lazy_extractors", "openload", "adobepass", "afreecatv", "generic"}
 
 

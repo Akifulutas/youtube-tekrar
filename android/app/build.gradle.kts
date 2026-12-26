@@ -5,31 +5,31 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Signing data stays out of git: android/keystore.properties (see README) or KURAN_* environment variables
+// Signing data stays out of git: android/keystore.properties (see README) or EZBERLE_* environment variables
 val keystoreProps = Properties().apply {
     rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 fun signing(key: String, env: String): String? = keystoreProps.getProperty(key) ?: System.getenv(env)
 
-val releaseKeystore = rootProject.file(
-    signing("storeFile", "KURAN_KEYSTORE_PATH")
-        ?: "${System.getProperty("user.home")}/.android/kurantekrar-release.jks"
-)
-val releasePassword = signing("storePassword", "KURAN_KEYSTORE_PASS")
+val releaseAlias = signing("keyAlias", "EZBERLE_KEY_ALIAS")
+val releasePassword = signing("storePassword", "EZBERLE_KEYSTORE_PASS")
+val releaseKeystore = signing("storeFile", "EZBERLE_KEYSTORE_PATH")?.let { rootProject.file(it) }
+    // The key of the app's private predecessor must never sign this one
+    ?.takeIf { it.exists() && releaseAlias == "ezberle" }
 
 android {
-    namespace = "com.yasemin.kurantekrar"
+    namespace = "app.ezberle"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.yasemin.kurantekrar"
+        applicationId = "app.ezberle"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.1.0"
+        versionCode = 7
+        versionName = "3.0.0"
 
         // Strip 80+ unused locale resource tables from dependencies
-        resourceConfigurations += listOf("tr")
+        resourceConfigurations += listOf("en", "tr")
     }
 
     splits {
@@ -37,17 +37,17 @@ android {
             isEnable = true
             reset()
             include("arm64-v8a", "armeabi-v7a")
-            isUniversalApk = false
+            isUniversalApk = true // one file for every phone
         }
     }
 
     signingConfigs {
-        if (releaseKeystore.exists() && releasePassword != null) {
+        if (releaseKeystore != null && releasePassword != null) {
             create("release") {
                 storeFile = releaseKeystore
                 storePassword = releasePassword
-                keyAlias = signing("keyAlias", "KURAN_KEY_ALIAS") ?: "kurantekrar"
-                keyPassword = signing("keyPassword", "KURAN_KEY_PASS") ?: releasePassword
+                keyAlias = releaseAlias
+                keyPassword = signing("keyPassword", "EZBERLE_KEY_PASS") ?: releasePassword
             }
         }
     }
@@ -67,6 +67,13 @@ android {
         }
         debug {
             isMinifyEnabled = false
+        }
+        // Same shrunk code as release, for trying it on an emulator. Its own id keeps it apart from the real app.
+        create("shrunk") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".shrunk"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
         }
     }
 
@@ -88,6 +95,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            excludes += setOf("lib/x86/**", "lib/x86_64/**") // no phones; would double the universal APK
         }
         resources {
             excludes += setOf(

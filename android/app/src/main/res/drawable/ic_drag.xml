@@ -8,6 +8,6 @@
         android:fillColor="#00000000"
         android:pathData="M5,8h14M5,12h14M5,16h14"
         android:strokeWidth="2"
-        android:strokeColor="#A4898A"
+        android:strokeColor="@color/ink_muted"
         android:strokeLineCap="round" />
 </vector>

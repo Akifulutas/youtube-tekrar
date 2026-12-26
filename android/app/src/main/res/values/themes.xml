@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.YaseminKuranTekrar" parent="android:Theme.Material.Light.NoActionBar">
+    <style name="Theme.Base" parent="android:Theme.Material.Light.NoActionBar" />
+    <bool name="light_bars">true</bool>
+
+    <style name="Theme.Ezberle" parent="Theme.Base">
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:colorPrimary">@color/rose_primary</item>
         <item name="android:colorPrimaryDark">@color/bg</item>
         <item name="android:colorAccent">@color/rose_primary</item>
         <item name="android:statusBarColor">@color/bg</item>
-        <item name="android:navigationBarColor">@color/bg</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightStatusBar">@bool/light_bars</item>
+        <!-- Navigation buttons are always white before Android 8.1; values-v27 has the matching bar -->
+        <item name="android:navigationBarColor">#1C1415</item>
     </style>
 </resources>

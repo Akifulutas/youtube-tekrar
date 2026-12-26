@@ -1,8 +1,9 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.util.Locale
 
 class TimeUtilsTest {
 
@@ -44,17 +45,41 @@ class TimeUtilsTest {
         assertNull(TimeUtils.parseClockLenient("a:b"))
     }
 
+    private val tr = TimeUtils.Labels("%1\$d sn", "%1\$d dk", "%1\$s saat", Locale.forLanguageTag("tr"))
+    private val en = TimeUtils.Labels("%1\$d sec", "%1\$d min", "%1\$s hr", Locale.ENGLISH)
+
     @Test
-    fun formatTotalDurationTurkish() {
-        assertEquals("45 sn", TimeUtils.formatTotalDuration(45))
-        assertEquals("1 dk", TimeUtils.formatTotalDuration(60))
-        assertEquals("30 dk", TimeUtils.formatTotalDuration(1800))
-        assertEquals("59 dk", TimeUtils.formatTotalDuration(3599))
-        assertEquals("1 saat", TimeUtils.formatTotalDuration(3600))
-        assertEquals("1,25 saat", TimeUtils.formatTotalDuration(4500))
-        assertEquals("1,5 saat", TimeUtils.formatTotalDuration(5400))
-        assertEquals("2,64 saat", TimeUtils.formatTotalDuration(1899L * 5L))
-        assertEquals("10 saat", TimeUtils.formatTotalDuration(36000L))
+    fun formatTotalDurationInBothLanguages() {
+        assertNull(TimeUtils.formatTotalDuration(0, tr))
+        assertEquals("45 sn", TimeUtils.formatTotalDuration(45, tr))
+        assertEquals("1 dk", TimeUtils.formatTotalDuration(60, tr))
+        assertEquals("59 dk", TimeUtils.formatTotalDuration(3599, tr))
+        assertEquals("1 saat", TimeUtils.formatTotalDuration(3600, tr))
+        assertEquals("1,25 saat", TimeUtils.formatTotalDuration(4500, tr))
+        assertEquals("1,5 saat", TimeUtils.formatTotalDuration(5400, tr))
+        assertEquals("2,64 saat", TimeUtils.formatTotalDuration(1899L * 5L, tr))
+        assertEquals("10 saat", TimeUtils.formatTotalDuration(36000L, tr))
+
+        assertEquals("45 sec", TimeUtils.formatTotalDuration(45, en))
+        assertEquals("30 min", TimeUtils.formatTotalDuration(1800, en))
+        assertEquals("1.25 hr", TimeUtils.formatTotalDuration(4500, en))
+    }
+
+    @Test
+    fun formatSizeUsesTheLanguageSeparator() {
+        assertEquals("1 KB", TimeUtils.formatSize(10, tr.locale))
+        assertEquals("1,5 MB", TimeUtils.formatSize(1_572_864, tr.locale))
+        assertEquals("1.5 MB", TimeUtils.formatSize(1_572_864, en.locale))
+        assertEquals("2.25 GB", TimeUtils.formatSize(2_415_919_104, en.locale))
+    }
+
+    @Test
+    fun filenamesKeepEveryScript() {
+        assertEquals("سورة-يس-3x.mp3", TimeUtils.sanitizeFilename("سورة يس", 3, "mp3"))
+        assertEquals("日本語-レッスン.mp3", TimeUtils.sanitizeFilename("日本語 レッスン!", 1, "mp3"))
+        assertEquals("한국어.mp3", TimeUtils.sanitizeFilename("한국어", 1, "mp3"))
+        assertEquals("Lecon-dete.mp3", TimeUtils.sanitizeFilename("Leçon d’été 🎧", 1, "mp3"))
+        assertEquals("etc-passwd.mp3", TimeUtils.sanitizeFilename("../../etc-passwd", 1, "mp3"))
     }
 
     @Test
@@ -78,7 +103,7 @@ class TimeUtilsTest {
             TimeUtils.sanitizeFilename("24.Cüz | Ok Takipli | Hızlı Mukabele", 5, "mp3")
         )
         assertEquals(
-            "kuran-3x.mp4",
+            "ezberle-3x.mp4",
             TimeUtils.sanitizeFilename("!!!", 3, "mp4")
         )
 

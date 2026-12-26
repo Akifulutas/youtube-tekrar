@@ -1,4 +1,4 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import android.content.ContentUris
 import android.content.ContentValues
@@ -38,7 +38,9 @@ data class LibraryItem(
 
 object LibraryRepository {
 
-    private const val STORE_FILENAME = "kuran_library.json"
+    /** Folder inside Downloads that holds the recordings. */
+    const val FOLDER = "Ezberle"
+    private const val STORE_FILENAME = "library.json"
     private val lock = Any()
 
     private val _items = MutableStateFlow<List<LibraryItem>>(emptyList())
@@ -96,24 +98,25 @@ object LibraryRepository {
         mimeType: String,
         estimatedDurationSec: Long,
         sizeBytes: Long,
-        repeats: Int
+        repeats: Int,
+        createdAtMs: Long = System.currentTimeMillis(),
+        lastPositionMs: Long = 0L
     ): LibraryItem {
         val appContext = context.applicationContext
         val probed = probeDurationSec(appContext, uri)
         val finalDur = if (probed > 0L) probed else estimatedDurationSec.coerceAtLeast(0L)
-        val cleanTitle = title.trim().ifEmpty { cleanTitleFromFilename(displayName) }
 
         val newItem = LibraryItem(
             id = UUID.randomUUID().toString(),
-            title = cleanTitle,
+            title = title.trim().ifEmpty { cleanTitleFromFilename(displayName) },
             displayName = displayName,
             uriString = uri.toString(),
             mimeType = mimeType,
             durationSec = finalDur,
             sizeBytes = sizeBytes,
             repeats = repeats.coerceAtLeast(1),
-            createdAtMs = System.currentTimeMillis(),
-            lastPositionMs = 0L
+            createdAtMs = createdAtMs,
+            lastPositionMs = lastPositionMs.coerceAtLeast(0L)
         )
 
         val updated = synchronized(lock) {
@@ -125,6 +128,9 @@ object LibraryRepository {
         _items.value = updated
         return newItem
     }
+
+    fun snapshot(context: Context): List<LibraryItem> =
+        synchronized(lock) { readStoreLocked(context.applicationContext) }
 
     fun updateLastPosition(context: Context, uriString: String, positionMs: Long) {
         if (uriString.isBlank()) return
@@ -188,36 +194,23 @@ object LibraryRepository {
         }
     }
 
+    /** Returns false and keeps the entry when the file is still there afterwards. */
     fun deleteItem(context: Context, item: LibraryItem): Boolean {
         val appContext = context.applicationContext
         try {
             val uri = Uri.parse(item.uriString)
-            if (uri.scheme == "content") {
-                appContext.contentResolver.delete(uri, null, null)
-            } else if (uri.scheme == "file" && uri.path != null) {
-                File(uri.path!!).delete()
+            when (uri.scheme) {
+                "content" -> appContext.contentResolver.delete(uri, null, null)
+                "file" -> uri.path?.let { File(it).delete() }
             }
-        } catch (_: Throwable) {
-            // Also try legacy Downloads/Kuran Tekrar fallback
-            try {
-                @Suppress("DEPRECATION")
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "Kuran Tekrar"
-                )
-                File(dir, item.displayName).delete()
-            } catch (_: Throwable) {
-            }
+        } catch (_: Exception) {
         }
+        if (isUriAccessible(appContext, item.uriString)) return false
 
-        val updated = synchronized(lock) {
-            val next = readStoreLocked(appContext).filterNot {
-                it.id == item.id || it.uriString == item.uriString
-            }
-            writeStoreLocked(appContext, next)
-            next
+        _items.value = synchronized(lock) {
+            readStoreLocked(appContext).filterNot { it.uriString == item.uriString }
+                .also { writeStoreLocked(appContext, it) }
         }
-        _items.value = updated
         return true
     }
 
@@ -260,7 +253,7 @@ object LibraryRepository {
                 MediaStore.Downloads.RELATIVE_PATH
             )
             val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
-            val selectionArgs = arrayOf("%Kuran Tekrar%")
+            val selectionArgs = arrayOf("${Environment.DIRECTORY_DOWNLOADS}/$FOLDER/%")
             val sortOrder = "${MediaStore.Downloads.DATE_ADDED} DESC"
 
             try {
@@ -312,7 +305,7 @@ object LibraryRepository {
                 @Suppress("DEPRECATION")
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                    "Kuran Tekrar"
+                    FOLDER
                 )
                 dir.listFiles()?.forEach { f ->
                     if (!f.isFile || f.length() <= 0L) return@forEach
@@ -355,7 +348,7 @@ object LibraryRepository {
     internal fun cleanTitleFromFilename(filename: String): String {
         val noExt = filename.substringBeforeLast('.')
         val noRepeat = noExt.replace(Regex("""-\d+x$"""), "")
-        return noRepeat.replace('-', ' ').trim().ifEmpty { "Kuran kaydı" }
+        return noRepeat.replace('-', ' ').trim().ifEmpty { noExt }
     }
 
     internal fun extractRepeatsFromFilename(filename: String): Int {
@@ -394,11 +387,12 @@ object LibraryRepository {
                 val o = arr.optJSONObject(i) ?: continue
                 val uri = o.optString("uriString", "")
                 if (uri.isBlank()) continue
+                val displayName = o.optString("displayName", "recording.mp3")
                 result.add(
                     LibraryItem(
                         id = o.optString("id", UUID.randomUUID().toString()),
-                        title = o.optString("title", "Kuran kaydı"),
-                        displayName = o.optString("displayName", "kuran.mp3"),
+                        title = o.optString("title").ifBlank { cleanTitleFromFilename(displayName) },
+                        displayName = displayName,
                         uriString = uri,
                         mimeType = o.optString("mimeType", "audio/mpeg"),
                         durationSec = o.optLong("durationSec", 0L),

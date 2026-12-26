@@ -1,4 +1,4 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import android.app.PendingIntent
 import android.content.Intent
@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
  * Lightweight Media3 MediaSessionService powering background & lock-screen playback
  * for both MP3 audio and MP4 video (continues playing audio seamlessly when screen is off).
  */
-class KuranPlaybackService : MediaSessionService() {
+class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()

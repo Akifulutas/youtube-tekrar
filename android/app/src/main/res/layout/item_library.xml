@@ -18,16 +18,17 @@
 
         <FrameLayout
             android:id="@+id/libIconWrap"
-            android:layout_width="46dp"
-            android:layout_height="46dp"
-            android:background="@drawable/bg_circle_blush">
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_circle_blush"
+            android:contentDescription="@string/action_play">
 
             <ImageView
                 android:id="@+id/libIcon"
                 android:layout_width="22dp"
                 android:layout_height="22dp"
                 android:layout_gravity="center"
-                android:contentDescription="Oynat"
+                android:contentDescription="@null"
                 android:src="@drawable/ic_audio" />
         </FrameLayout>
 
@@ -65,7 +66,7 @@
                     android:paddingVertical="2dp"
                     android:text="MP3"
                     android:textColor="@color/rose_primary"
-                    android:textSize="10.5sp"
+                    android:textSize="11sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -83,13 +84,13 @@
 
         <ImageView
             android:id="@+id/libMoreBtn"
-            android:layout_width="38dp"
-            android:layout_height="38dp"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
             android:background="?android:attr/selectableItemBackgroundBorderless"
             android:clickable="true"
-            android:contentDescription="Seçenekler"
+            android:contentDescription="@string/more_options"
             android:focusable="true"
-            android:padding="9dp"
+            android:padding="14dp"
             android:src="@drawable/ic_more" />
     </LinearLayout>
 

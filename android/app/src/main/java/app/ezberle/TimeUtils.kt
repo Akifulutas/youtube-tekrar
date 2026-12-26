@@ -1,6 +1,9 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
+import android.content.Context
+import java.math.RoundingMode
 import java.text.Normalizer
+import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToLong
@@ -48,13 +51,13 @@ object TimeUtils {
         val clean = text.trim()
         if (clean.isEmpty()) return null
 
-        if (clean.all { it.isDigit() }) {
+        if (clean.all { it in '0'..'9' }) {
             return clean.toLongOrNull()?.times(60L)
         }
 
         val parts = clean.split(':').map { it.trim() }
         if (parts.size !in 2..3) return null
-        if (parts.any { it.isEmpty() || !it.all { ch -> ch.isDigit() } }) return null
+        if (parts.any { it.isEmpty() || !it.all { ch -> ch in '0'..'9' } }) return null
 
         val nums = parts.map { it.toLongOrNull() ?: return null }
         return if (nums.size == 2) {
@@ -97,52 +100,55 @@ object TimeUtils {
         return parts.fold(0L) { acc, p -> acc * 60L + (p.toLongOrNull() ?: return null) }
     }
 
-    fun formatTotalDuration(totalSeconds: Long): String? {
-        if (totalSeconds <= 0L) return null
-        if (totalSeconds < 60L) {
-            return "$totalSeconds sn"
-        }
-        if (totalSeconds < 3600L) {
-            val m = totalSeconds / 60L
-            return "$m dk"
-        }
-        val hoursFloat = totalSeconds.toDouble() / 3600.0
-        val hrStr = String.format(Locale.US, "%.2f", hoursFloat)
-            .trimEnd('0')
-            .trimEnd('.')
-            .replace('.', ',')
-        return "$hrStr saat"
+    /** Seconds below a minute, whole minutes below an hour, then hours with up to two decimals. */
+    fun formatTotalDuration(totalSeconds: Long, labels: Labels): String? = when {
+        totalSeconds <= 0L -> null
+        totalSeconds < 60L -> labels.seconds.format(labels.locale, totalSeconds)
+        totalSeconds < 3600L -> labels.minutes.format(labels.locale, totalSeconds / 60L)
+        else -> labels.hours.format(formatDecimal(totalSeconds / 3600.0, 2, labels.locale))
     }
 
-    fun formatSize(bytes: Long): String {
-        if (bytes < 1024L * 1024L) {
-            val kb = max(1L, (bytes / 1024.0).roundToLong())
-            return "$kb KB"
+    fun formatSize(bytes: Long, locale: Locale): String {
+        val mb = 1024.0 * 1024.0
+        return when {
+            bytes < mb -> "${max(1L, (bytes / 1024.0).roundToLong())} KB"
+            bytes < mb * 1024.0 -> "${formatDecimal(bytes / mb, 1, locale)} MB"
+            else -> "${formatDecimal(bytes / (mb * 1024.0), 2, locale)} GB"
         }
-        if (bytes < 1024L * 1024L * 1024L) {
-            val mb = bytes.toDouble() / (1024.0 * 1024.0)
-            return "${String.format(Locale.US, "%.1f", mb).replace('.', ',')} MB"
-        }
-        val gb = bytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
-        return "${String.format(Locale.US, "%.2f", gb).replace('.', ',')} GB"
     }
 
+    /** Rounded, without trailing zeros: 1.50 -> "1.5" in English, "1,5" in Turkish. */
+    fun formatDecimal(value: Double, maxDecimals: Int, locale: Locale): String =
+        NumberFormat.getNumberInstance(locale).apply {
+            maximumFractionDigits = maxDecimals
+            isGroupingUsed = false
+            roundingMode = RoundingMode.HALF_UP
+        }.format(value)
+
+    /** Unit names of the language the app is shown in; [locale] matches them, not the phone's region. */
+    class Labels(val seconds: String, val minutes: String, val hours: String, val locale: Locale) {
+        constructor(context: Context) : this(
+            context.getString(R.string.unit_seconds),
+            context.getString(R.string.unit_minutes),
+            context.getString(R.string.unit_hours),
+            appLocale(context)
+        )
+    }
+
+    fun appLocale(context: Context): Locale = Locale.forLanguageTag(context.getString(R.string.format_locale))
+
+    /** Keeps letters of every script; drops accents from Latin ones and everything file systems dislike. */
     fun sanitizeFilename(title: String?, repeats: Int, ext: String): String {
-        val raw = (title ?: "").trim()
-            .replace('ı', 'i').replace('İ', 'I')
-            .replace('ğ', 'g').replace('Ğ', 'G')
-            .replace('ü', 'u').replace('Ü', 'U')
-            .replace('ş', 's').replace('Ş', 'S')
-            .replace('ö', 'o').replace('Ö', 'O')
-            .replace('ç', 'c').replace('Ç', 'C')
-        val normalized = Normalizer.normalize(raw, Normalizer.Form.NFKD)
+        val plain = Normalizer.normalize((title ?: "").replace('ı', 'i'), Normalizer.Form.NFKD)
             .replace(Regex("""[\u0300-\u036f]"""), "")
-            .replace(Regex("""[^\w\s-]"""), "")
+            .replace(Regex("""[^\p{L}\p{M}\p{N}\s_-]"""), "")
             .trim()
             .replace(Regex("""\s+"""), "-")
+        val name = Normalizer.normalize(plain, Normalizer.Form.NFC)
             .take(60)
-            .ifEmpty { "kuran" }
+            .trimEnd { it.isHighSurrogate() || it == '-' }
+            .ifEmpty { "ezberle" }
         val suffix = if (repeats > 1) "-${repeats}x" else ""
-        return "$normalized$suffix.$ext"
+        return "$name$suffix.$ext"
     }
 }

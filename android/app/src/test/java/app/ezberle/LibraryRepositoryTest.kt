@@ -1,4 +1,4 @@
-package com.yasemin.kurantekrar
+package app.ezberle
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -43,5 +43,19 @@ class LibraryRepositoryTest {
                 now = listOf(justCreated, renamed)
             )
         )
+    }
+
+    @Test
+    fun olderLibraryEntriesWithoutATitleUseTheFileName() {
+        val parsed = LibraryRepository.parseItems("""[{"uriString":"content://1","displayName":"Ders-Bir-5x.mp3"}]""")
+        assertEquals("Ders Bir", parsed.single().title)
+    }
+
+    @Test
+    fun aSecondImportRecognisesTheSameRecording() = with(LibraryImporter) {
+        val old = item("content://old/1", 7L, title = "Ders")
+        assertEquals(true, old.copy(uriString = "content://new/9", title = "Yeni ad").isSameRecording(old))
+        assertEquals(false, old.copy(repeats = 9).isSameRecording(old))
+        assertEquals(false, old.copy(createdAtMs = 0L).isSameRecording(old.copy(createdAtMs = 0L)))
     }
 }
