@@ -247,7 +247,7 @@
 
     state.file = file;
     dropzone.classList.add('has-file');
-    dropzoneText.textContent = 'Başka dosya seç';
+    dropzoneText.textContent = 'Dosya seç';
     dropzoneHint.textContent = formatSize(file.size);
 
     fileMeta.hidden = false;

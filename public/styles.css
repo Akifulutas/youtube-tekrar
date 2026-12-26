@@ -68,11 +68,11 @@ body {
 }
 
 .title {
-  margin: 0 0 2px;
-  font-size: 1.25rem;
+  margin: 0 0 4px;
+  font-size: 1.65rem;
   font-weight: 600;
-  letter-spacing: -0.025em;
-  line-height: 1.2;
+  letter-spacing: -0.03em;
+  line-height: 1.18;
   color: var(--ink);
 }
 
