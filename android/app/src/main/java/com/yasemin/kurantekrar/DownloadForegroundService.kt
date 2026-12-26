@@ -174,6 +174,8 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private var lastNotifTimeMs = 0L
+
     private fun buildNotification(text: String, progressPct: Int): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -189,6 +191,7 @@ class DownloadForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_notif_loop)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
+            .setSubText("Arka planda iniyor")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingOpen)
@@ -202,6 +205,9 @@ class DownloadForegroundService : Service() {
     }
 
     private fun updateNotification(text: String, progressPct: Int) {
+        val now = System.currentTimeMillis()
+        if (progressPct in 1..99 && now - lastNotifTimeMs < 600L) return
+        lastNotifTimeMs = now
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIF_ID, buildNotification(text, progressPct))

@@ -865,8 +865,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun removeVideoCard(controller: VideoItemController) {
-        if (videoItems.size <= 1) return
         DownloadForegroundService.clearTerminalState()
+        if (videoItems.size <= 1) {
+            controller.clearContent()
+            return
+        }
         controller.dispose()
         videoItems.remove(controller)
         binding.videoListContainer.removeView(controller.itemBinding.root)
@@ -879,7 +882,7 @@ class MainActivity : ComponentActivity() {
         videoItems.forEachIndexed { idx, ctrl ->
             ctrl.itemBinding.itemLabel.text = if (isMulti) "Video ${idx + 1}" else "YouTube linki"
             ctrl.itemBinding.itemDragHandle.visibility = if (isMulti) View.VISIBLE else View.GONE
-            ctrl.itemBinding.itemRemoveBtn.visibility = if (isMulti) View.VISIBLE else View.GONE
+            ctrl.itemBinding.itemRemoveBtn.visibility = View.VISIBLE
             ctrl.itemBinding.itemModeFullBtn.text = getString(
                 if (isMulti) R.string.mode_full_short else R.string.mode_full
             )
@@ -1259,6 +1262,16 @@ class MainActivity : ComponentActivity() {
     private fun updateLibraryBannerFromState(st: JobState) {
         if (activeTab == TAB_LIBRARY && st is JobState.Running) {
             binding.libraryProgressText.text = st.statusText
+            val pct = st.progressPct.coerceIn(0, 100)
+            binding.libraryProgressPct.text = "%$pct"
+            binding.libraryProgressBar.isIndeterminate = st.progressPct < 0
+            if (st.progressPct >= 0) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    binding.libraryProgressBar.setProgress(pct, true)
+                } else {
+                    binding.libraryProgressBar.progress = pct
+                }
+            }
             binding.libraryProgressBanner.visibility = View.VISIBLE
         } else {
             binding.libraryProgressBanner.visibility = View.GONE
@@ -1273,15 +1286,28 @@ class MainActivity : ComponentActivity() {
                 binding.downloadBtn.setBackgroundResource(R.drawable.bg_primary_btn)
                 binding.downloadSpinner.visibility = View.GONE
                 binding.downloadLabel.text = getString(R.string.btn_download)
+                binding.downloadProgressBox.visibility = View.GONE
                 binding.statusRow.visibility = View.GONE
             }
 
             is JobState.Running -> {
                 binding.downloadBtn.isEnabled = false
-                binding.downloadBtn.alpha = 0.82f
+                binding.downloadBtn.alpha = 0.86f
                 binding.downloadBtn.setBackgroundResource(R.drawable.bg_primary_btn)
                 binding.downloadSpinner.visibility = View.VISIBLE
                 binding.downloadLabel.text = st.statusText
+
+                binding.downloadProgressBox.visibility = View.VISIBLE
+                val pct = st.progressPct.coerceIn(0, 100)
+                binding.downloadProgressPct.text = "%$pct"
+                binding.downloadProgressBar.isIndeterminate = st.progressPct < 0
+                if (st.progressPct >= 0) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        binding.downloadProgressBar.setProgress(pct, true)
+                    } else {
+                        binding.downloadProgressBar.progress = pct
+                    }
+                }
 
                 binding.statusRow.visibility = View.VISIBLE
                 binding.statusText.visibility = View.GONE
@@ -1303,6 +1329,7 @@ class MainActivity : ComponentActivity() {
                 binding.downloadBtn.setBackgroundResource(R.drawable.bg_success_btn)
                 binding.downloadSpinner.visibility = View.GONE
                 binding.downloadLabel.text = getString(R.string.btn_downloaded)
+                binding.downloadProgressBox.visibility = View.GONE
 
                 binding.statusRow.visibility = View.VISIBLE
                 binding.statusText.visibility = View.VISIBLE
@@ -1329,6 +1356,7 @@ class MainActivity : ComponentActivity() {
                 binding.downloadBtn.setBackgroundResource(R.drawable.bg_primary_btn)
                 binding.downloadSpinner.visibility = View.GONE
                 binding.downloadLabel.text = getString(R.string.btn_download)
+                binding.downloadProgressBox.visibility = View.GONE
                 showError(st.message)
             }
         }
@@ -1503,6 +1531,25 @@ class MainActivity : ComponentActivity() {
             itemBinding.itemUrlInput.setText(url)
             itemBinding.itemUrlInput.setSelection(url.length)
             TimeUtils.extractYoutubeUrl(url)?.let { scheduleItemFetch(it) }
+        }
+
+        fun clearContent() {
+            itemFetchJob?.cancel()
+            lastUrl = null
+            title = null
+            durationSec = null
+            suppress = true
+            itemBinding.itemUrlInput.setText("")
+            itemBinding.itemStartInput.setText("00:00")
+            itemBinding.itemEndInput.setText("")
+            itemBinding.itemRangeSlider.visibility = View.GONE
+            suppress = false
+            hideSmooth(itemBinding.itemMetaRow)
+            if (itemMode != "full") {
+                switchItemMode("full")
+            }
+            DownloadForegroundService.clearTerminalState()
+            updateTotalDuration()
         }
 
         fun getClipSeconds(): Long? {

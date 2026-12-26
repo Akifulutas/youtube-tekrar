@@ -13,8 +13,8 @@ android {
         applicationId = "com.yasemin.kurantekrar"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "2.0.1"
 
         // Strip 80+ unused locale resource tables from dependencies
         resourceConfigurations += listOf("tr")

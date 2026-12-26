@@ -2,6 +2,7 @@ package com.yasemin.kurantekrar
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -45,16 +46,25 @@ data class DownloadOutput(
     val repeats: Int
 )
 
+private data class DownloadedSource(
+    val file: File,
+    val title: String?,
+    val durationSec: Long?,
+    val needsLocalTrim: Boolean
+)
+
 object MediaEngine {
     private const val PREFS = "kuran_tekrar_prefs"
-    private const val KEY_LAST_UPDATE_MS = "ytdlp_last_update_ms"
-    private const val UPDATE_INTERVAL_MS = 3L * 24L * 60L * 60L * 1000L // 3 days
+    private const val KEY_BUNDLED_YTDLP_VER = "bundled_ytdlp_version"
+    private const val BUNDLED_YTDLP_VERSION = "2026.12.12"
 
     private val initLock = Any()
+    private val updateLock = Any()
+
     @Volatile
     private var engineReady = false
     @Volatile
-    private var updatedThisSession = false
+    private var updatedOnErrorThisSession = false
 
     private val activeYtdlpProcessId = AtomicReference<String?>(null)
     private val activeFfmpegProcess = AtomicReference<java.lang.Process?>(null)
@@ -104,14 +114,34 @@ object MediaEngine {
         }
     }
 
-    /** Offline-only native binary extraction run after first frame is idle (0 network usage). */
+    private fun ytdlpCacheDir(appContext: Context): File {
+        return File(appContext.cacheDir, "ytdlp-cache").apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    /**
+     * Offline-only binary extraction run after first frame is idle (0 network wait).
+     * Automatically replaces stale pre-2026.12.12 yt-dlp binaries from earlier APK versions.
+     */
     fun warmUpBinariesOnly(context: Context) {
         val appContext = context.applicationContext
         if (!engineReady) {
             synchronized(initLock) {
                 if (!engineReady) {
+                    val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    if (prefs.getString(KEY_BUNDLED_YTDLP_VER, null) != BUNDLED_YTDLP_VERSION) {
+                        val oldBin = File(
+                            File(appContext.noBackupFilesDir, YoutubeDL.baseName),
+                            "yt-dlp/yt-dlp"
+                        )
+                        if (oldBin.exists()) {
+                            oldBin.delete()
+                        }
+                    }
                     YoutubeDL.getInstance().init(appContext)
                     FFmpeg.getInstance().init(appContext)
+                    prefs.edit().putString(KEY_BUNDLED_YTDLP_VER, BUNDLED_YTDLP_VERSION).apply()
                     engineReady = true
                 }
             }
@@ -121,54 +151,41 @@ object MediaEngine {
     fun ensureInitialized(context: Context, onStatus: ((String) -> Unit)? = null) {
         val appContext = context.applicationContext
         if (!engineReady) {
-            synchronized(initLock) {
-                if (!engineReady) {
-                    onStatus?.invoke("Motor hazırlanıyor…")
-                    YoutubeDL.getInstance().init(appContext)
-                    FFmpeg.getInstance().init(appContext)
-                    engineReady = true
-                }
-            }
+            onStatus?.invoke("Motor hazırlanıyor…")
+            warmUpBinariesOnly(appContext)
         }
-        maybeAutoUpdateYtdlp(appContext, force = false, onStatus = onStatus)
     }
 
-    private fun maybeAutoUpdateYtdlp(
+    /**
+     * Serialized fallback updater — runs ONLY when a YouTube request actually fails,
+     * never racing with an active download or stalling the first run.
+     */
+    private fun updateYtdlpOnError(
         appContext: Context,
-        force: Boolean,
         onStatus: ((String) -> Unit)? = null
     ): Boolean {
-        if (updatedThisSession) return false
-        val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val last = prefs.getLong(KEY_LAST_UPDATE_MS, 0L)
-        val now = System.currentTimeMillis()
-        if (!force && last > 0L && (now - last) < UPDATE_INTERVAL_MS) {
-            return false
-        }
-        updatedThisSession = true
-        return try {
-            if (force) onStatus?.invoke("İndirici güncelleniyor…")
-            val status = YoutubeDL.getInstance().updateYoutubeDL(
-                appContext,
-                YoutubeDL.UpdateChannel.STABLE
-            )
-            prefs.edit().putLong(KEY_LAST_UPDATE_MS, System.currentTimeMillis()).apply()
-            status == YoutubeDL.UpdateStatus.DONE
-        } catch (_: Throwable) {
-            if (force) {
+        synchronized(updateLock) {
+            if (updatedOnErrorThisSession) return false
+            onStatus?.invoke("İndirici güncelleniyor…")
+            val ok = try {
+                val st = YoutubeDL.getInstance().updateYoutubeDL(
+                    appContext,
+                    YoutubeDL.UpdateChannel.STABLE
+                )
+                st == YoutubeDL.UpdateStatus.DONE || st == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE
+            } catch (_: Throwable) {
                 try {
-                    val status = YoutubeDL.getInstance().updateYoutubeDL(
+                    val st = YoutubeDL.getInstance().updateYoutubeDL(
                         appContext,
                         YoutubeDL.UpdateChannel.NIGHTLY
                     )
-                    prefs.edit().putLong(KEY_LAST_UPDATE_MS, System.currentTimeMillis()).apply()
-                    status == YoutubeDL.UpdateStatus.DONE
+                    st == YoutubeDL.UpdateStatus.DONE || st == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE
                 } catch (_: Throwable) {
                     false
                 }
-            } else {
-                false
             }
+            if (ok) updatedOnErrorThisSession = true
+            return ok
         }
     }
 
@@ -177,11 +194,16 @@ object MediaEngine {
         val appContext = context.applicationContext
         ensureInitialized(appContext)
 
-        fun queryOnce(): VideoMeta {
+        fun queryOnce(useAltClient: Boolean): VideoMeta {
             val req = YoutubeDLRequest(url)
             req.addOption("--no-playlist")
-            req.addOption("--socket-timeout", "20")
+            req.addOption("--force-ipv4")
+            req.addOption("--socket-timeout", "18")
             req.addOption("--no-warnings")
+            req.addOption("--cache-dir", ytdlpCacheDir(appContext).absolutePath)
+            if (useAltClient) {
+                req.addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,web")
+            }
             val info = YoutubeDL.getInstance().getInfo(req)
             val title = info.title?.trim().orEmpty()
             val dur = info.duration.toLong().takeIf { it > 0L }
@@ -189,12 +211,16 @@ object MediaEngine {
         }
 
         return try {
-            queryOnce()
+            queryOnce(useAltClient = false)
         } catch (firstErr: Throwable) {
-            if (maybeAutoUpdateYtdlp(appContext, force = true)) {
-                queryOnce()
-            } else {
-                throw firstErr
+            try {
+                queryOnce(useAltClient = true)
+            } catch (_: Throwable) {
+                if (updateYtdlpOnError(appContext)) {
+                    queryOnce(useAltClient = false)
+                } else {
+                    throw firstErr
+                }
             }
         }
     }
@@ -211,7 +237,8 @@ object MediaEngine {
 
         val appContext = context.applicationContext
         resetCancel()
-        ensureInitialized(appContext) { msg -> onProgress(msg, -1) }
+        onProgress("Hazırlanıyor…", 2)
+        ensureInitialized(appContext) { msg -> onProgress(msg, 3) }
         checkCanceled()
 
         val rootCache = appContext.externalCacheDir ?: appContext.cacheDir
@@ -224,49 +251,57 @@ object MediaEngine {
         val clipExt = if (format == "mp3") "mp3" else "mp4"
 
         try {
-            // Estimate combined one-pass duration up front so multi-video MP3 uses unified bitrate & channels
-            val resolvedMeta = sources.mapIndexed { idx, src ->
+            // Only fetch metadata before download when a range needs bounds validation and duration isn't cached yet
+            val resolvedTitles = MutableList(sources.size) { sources[it].knownTitle?.trim().orEmpty() }
+            val resolvedDurs = MutableList(sources.size) { sources[it].knownDurationSec }
+
+            sources.forEachIndexed { idx, src ->
                 checkCanceled()
-                var title = src.knownTitle?.trim().orEmpty()
-                var dur = src.knownDurationSec
-                if (title.isEmpty() || dur == null) {
+                if (src.isRange && resolvedDurs[idx] == null) {
                     val prefix = if (isMulti) "Video ${idx + 1}/${sources.size}: " else ""
-                    onProgress("${prefix}Bilgi alınıyor…", -1)
+                    onProgress("${prefix}Süre kontrol ediliyor…", 4)
                     try {
                         val meta = fetchInfo(appContext, src.url)
-                        if (title.isEmpty()) title = meta.title
-                        if (dur == null) dur = meta.durationSec
+                        if (resolvedTitles[idx].isEmpty()) resolvedTitles[idx] = meta.title
+                        if (resolvedDurs[idx] == null) resolvedDurs[idx] = meta.durationSec
                     } catch (_: Throwable) {
                     }
                 }
+                val dur = resolvedDurs[idx]
                 if (src.isRange && dur != null && dur > 0L) {
                     if (src.startSec < 0L || src.startSec >= dur || src.endSec > dur || src.endSec <= src.startSec) {
                         val label = if (isMulti) "Video ${idx + 1} aralığı" else "Dakika aralığı"
                         throw IllegalArgumentException("$label video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
                     }
                 }
-                val clipDur = if (src.isRange) (src.endSec - src.startSec).coerceAtLeast(1L) else (dur ?: 0L)
-                Triple(title, dur, clipDur)
             }
 
-            val totalOnePassSec = resolvedMeta.sumOf { it.third }
+            // Estimate unified MP3 spec for multi-video concat compatibility
+            val estOnePassSec = sources.indices.sumOf { idx ->
+                val src = sources[idx]
+                if (src.isRange) (src.endSec - src.startSec).coerceAtLeast(1L) else (resolvedDurs[idx] ?: 0L)
+            }
             val unifiedMp3Bitrate = when {
-                totalOnePassSec > 3600L -> "64k"
-                totalOnePassSec > 900L -> "96k"
+                estOnePassSec > 3600L -> "64k"
+                estOnePassSec > 900L -> "96k"
                 else -> "128k"
             }
-            val unifiedMp3Channels = if (totalOnePassSec > 3600L) "1" else "2"
+            val unifiedMp3Channels = if (estOnePassSec > 3600L) "1" else "2"
 
             val clipFiles = mutableListOf<File>()
+            var totalActualOnePassSec = 0L
 
             sources.forEachIndexed { idx, src ->
                 checkCanceled()
                 val prefix = if (isMulti) "Video ${idx + 1}/${sources.size} " else ""
                 val itemDir = File(workDir, "src_$idx").apply { mkdirs() }
-                val clipDurSec = resolvedMeta[idx].third
 
-                var needsLocalTrim = false
-                val rawFile = downloadSource(
+                // Each video owns slice [sliceStart..sliceEnd] within 5..90% of total progress
+                val sliceStart = 5 + (idx * 85) / sources.size
+                val sliceEnd = 5 + ((idx + 1) * 85) / sources.size
+                val dlEnd = sliceStart + ((sliceEnd - sliceStart) * 70) / 100
+
+                val downloaded = downloadSource(
                     appContext = appContext,
                     url = src.url,
                     itemDir = itemDir,
@@ -275,24 +310,44 @@ object MediaEngine {
                     startSec = src.startSec,
                     endSec = src.endSec,
                     labelPrefix = prefix,
-                    onNeedsLocalTrim = { needsLocalTrim = it },
+                    progressStart = sliceStart,
+                    progressEnd = dlEnd,
                     onProgress = onProgress
                 )
                 checkCanceled()
 
+                if (resolvedTitles[idx].isEmpty() && !downloaded.title.isNullOrBlank()) {
+                    resolvedTitles[idx] = downloaded.title
+                }
+                if (resolvedDurs[idx] == null && downloaded.durationSec != null && downloaded.durationSec > 0L) {
+                    resolvedDurs[idx] = downloaded.durationSec
+                }
+
+                val rawDurationSec = downloaded.durationSec
+                    ?: resolvedDurs[idx]
+                    ?: probeFileDurationSec(downloaded.file)
+                val clipDurSec = if (src.isRange) {
+                    (src.endSec - src.startSec).coerceAtLeast(1L)
+                } else {
+                    rawDurationSec
+                }
+                totalActualOnePassSec += clipDurSec.coerceAtLeast(0L)
+
                 val clipFile = File(workDir, "clip_$idx.$clipExt")
                 prepareSingleClip(
                     appContext = appContext,
-                    rawFile = rawFile,
+                    rawFile = downloaded.file,
                     clipFile = clipFile,
                     format = format,
                     forceUnifiedSpec = isMulti,
                     unifiedMp3Bitrate = unifiedMp3Bitrate,
                     unifiedMp3Channels = unifiedMp3Channels,
-                    needsLocalTrim = needsLocalTrim,
+                    needsLocalTrim = downloaded.needsLocalTrim,
                     startSec = src.startSec,
                     clipDurationSec = clipDurSec,
                     labelPrefix = prefix,
+                    progressStart = dlEnd,
+                    progressEnd = sliceEnd,
                     onProgress = onProgress
                 )
                 itemDir.deleteRecursively()
@@ -304,7 +359,7 @@ object MediaEngine {
                 clipFiles.add(clipFile)
             }
 
-            // Merge all clips + repeat N times in a single lossless concat pass!
+            // Merge all clips + repeat N times in a single lossless concat pass
             val finalTempFile = if (clipFiles.size == 1 && repeats == 1) {
                 clipFiles[0]
             } else {
@@ -313,7 +368,7 @@ object MediaEngine {
                     isMulti -> "Videolar birleştiriliyor…"
                     else -> "Tekrarlanıyor (${repeats}x)…"
                 }
-                onProgress(stageText, -1)
+                onProgress(stageText, 92)
                 val outFile = File(workDir, "final.$clipExt")
                 concatClipsLossless(
                     appContext = appContext,
@@ -332,13 +387,13 @@ object MediaEngine {
                 throw IOException("Birleşik dosya oluşturulamadı.")
             }
 
-            onProgress("Kütüphaneye kaydediliyor…", 98)
-            val firstTitle = resolvedMeta.firstOrNull()?.first.orEmpty().ifEmpty { "Kuran kaydı" }
+            onProgress("Kütüphaneye kaydediliyor…", 97)
+            val firstTitle = resolvedTitles.firstOrNull { it.isNotBlank() } ?: "Kuran kaydı"
             val combinedTitle = if (isMulti) "$firstTitle + ${sources.size - 1} video" else firstTitle
             val outName = TimeUtils.sanitizeFilename(combinedTitle, repeats, clipExt)
             val mimeType = if (format == "mp3") "audio/mpeg" else "video/mp4"
-            val estimatedTotalSec = totalOnePassSec * repeats.coerceAtLeast(1)
-            return saveToDownloads(
+            val estimatedTotalSec = totalActualOnePassSec * repeats.coerceAtLeast(1)
+            val saved = saveToDownloads(
                 appContext = appContext,
                 srcFile = finalTempFile,
                 title = combinedTitle,
@@ -347,6 +402,8 @@ object MediaEngine {
                 estimatedDurationSec = estimatedTotalSec,
                 repeats = repeats
             )
+            onProgress("Tamamlandı", 100)
+            return saved
         } finally {
             activeYtdlpProcessId.set(null)
             activeFfmpegProcess.set(null)
@@ -363,25 +420,38 @@ object MediaEngine {
         startSec: Long,
         endSec: Long,
         labelPrefix: String,
-        onNeedsLocalTrim: (Boolean) -> Unit,
+        progressStart: Int,
+        progressEnd: Int,
         onProgress: (String, Int) -> Unit
-    ): File {
+    ): DownloadedSource {
+        val span = (progressEnd - progressStart).coerceAtLeast(1)
+
         fun cleanDir() {
             itemDir.listFiles()?.forEach { it.delete() }
         }
 
-        fun runYtdlp(useSections: Boolean): File {
+        fun runYtdlp(useSections: Boolean, useAltClient: Boolean): DownloadedSource {
             cleanDir()
             val req = YoutubeDLRequest(url)
             req.addOption("--no-playlist")
             req.addOption("--no-warnings")
-            req.addOption("--socket-timeout", "30")
+            req.addOption("--force-ipv4")
+            req.addOption("--continue")
+            req.addOption("--concurrent-fragments", "4")
+            req.addOption("--throttled-rate", "100K")
+            req.addOption("--socket-timeout", "25")
             req.addOption("--retries", "5")
             req.addOption("--fragment-retries", "5")
+            req.addOption("--cache-dir", ytdlpCacheDir(appContext).absolutePath)
             req.addOption("--newline")
+            req.addOption("--write-info-json")
+
+            if (useAltClient) {
+                req.addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,web")
+            }
 
             if (format == "mp3") {
-                req.addOption("-f", "bestaudio/best")
+                req.addOption("-f", "bestaudio[abr<=128]/bestaudio/best")
             } else {
                 req.addOption(
                     "-f",
@@ -398,13 +468,16 @@ object MediaEngine {
 
             val pid = "kuran-${UUID.randomUUID().toString().take(8)}"
             activeYtdlpProcessId.set(pid)
+            var lastReported = progressStart
             try {
-                onProgress("${labelPrefix}indiriliyor…", 0)
+                onProgress("${labelPrefix}indiriliyor…", progressStart)
                 YoutubeDL.getInstance().execute(req, pid) { progress, _, _ ->
-                    if (!canceled.get()) {
-                        val pct = progress.toInt().coerceIn(0, 100)
-                        if (pct > 0) {
-                            onProgress("${labelPrefix}indiriliyor %$pct…", pct)
+                    if (!canceled.get() && progress >= 0f) {
+                        val p = progress.toInt().coerceIn(0, 100)
+                        val mapped = (progressStart + (p * span) / 100).coerceIn(progressStart, progressEnd)
+                        if (mapped > lastReported || p > 0) {
+                            lastReported = mapped
+                            onProgress("${labelPrefix}indiriliyor %$p…", mapped)
                         }
                     }
                 }
@@ -415,16 +488,43 @@ object MediaEngine {
             }
 
             checkCanceled()
-            return itemDir.listFiles()
-                ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && it.length() > 0L }
+            val mediaFile = itemDir.listFiles()
+                ?.filter {
+                    it.isFile &&
+                        it.name.startsWith("raw.") &&
+                        !it.name.endsWith(".part") &&
+                        !it.name.endsWith(".ytdl") &&
+                        !it.name.endsWith(".json") &&
+                        it.length() > 0L
+                }
                 ?.maxByOrNull { it.length() }
                 ?: throw IOException("${labelPrefix}indirilen dosya bulunamadı.")
+
+            var title: String? = null
+            var dur: Long? = null
+            val infoFile = itemDir.listFiles()?.firstOrNull { it.isFile && it.name.endsWith(".info.json") }
+            if (infoFile != null) {
+                try {
+                    val obj = org.json.JSONObject(infoFile.readText(Charsets.UTF_8))
+                    title = obj.optString("title", "").trim().takeIf { it.isNotBlank() }
+                    val d = obj.optDouble("duration", -1.0)
+                    if (d > 0.0) dur = d.toLong()
+                } catch (_: Throwable) {
+                }
+            }
+
+            return DownloadedSource(
+                file = mediaFile,
+                title = title,
+                durationSec = dur,
+                needsLocalTrim = isRange && !useSections
+            )
         }
 
+        // Fast path for ranges: download only the requested time section directly
         if (isRange) {
             try {
-                onNeedsLocalTrim(false)
-                return runYtdlp(useSections = true)
+                return runYtdlp(useSections = true, useAltClient = false)
             } catch (e: UserCanceledException) {
                 throw e
             } catch (_: Throwable) {
@@ -432,16 +532,32 @@ object MediaEngine {
             }
         }
 
-        onNeedsLocalTrim(isRange)
         return try {
-            runYtdlp(useSections = false)
+            runYtdlp(useSections = false, useAltClient = false)
         } catch (e: UserCanceledException) {
             throw e
         } catch (firstErr: Throwable) {
             checkCanceled()
-            val updated = maybeAutoUpdateYtdlp(appContext, force = true) { msg -> onProgress(msg, -1) }
+            // Retry 1: alternative YouTube client (fast, avoids JS/SABR issues)
+            try {
+                onProgress("${labelPrefix}yeniden deneniyor…", progressStart)
+                return runYtdlp(useSections = false, useAltClient = true)
+            } catch (e: UserCanceledException) {
+                throw e
+            } catch (_: Throwable) {
+                checkCanceled()
+            }
+
+            // Retry 2: synchronized yt-dlp update if still failing
+            val updated = updateYtdlpOnError(appContext) { msg -> onProgress(msg, progressStart) }
             if (updated) {
-                runYtdlp(useSections = false)
+                try {
+                    runYtdlp(useSections = false, useAltClient = false)
+                } catch (e: UserCanceledException) {
+                    throw e
+                } catch (secondErr: Throwable) {
+                    throw mapFriendlyError(secondErr)
+                }
             } else {
                 throw mapFriendlyError(firstErr)
             }
@@ -460,8 +576,18 @@ object MediaEngine {
         startSec: Long,
         clipDurationSec: Long,
         labelPrefix: String,
+        progressStart: Int,
+        progressEnd: Int,
         onProgress: (String, Int) -> Unit
     ) {
+        val span = (progressEnd - progressStart).coerceAtLeast(1)
+        val emitEncodeProgress: (Int) -> Unit = { encPct ->
+            val mapped = (progressStart + (encPct.coerceIn(0, 100) * span) / 100)
+                .coerceIn(progressStart, progressEnd)
+            val verb = if (needsLocalTrim) "kesiliyor" else if (format == "mp3") "MP3 hazırlanıyor" else "video hazırlanıyor"
+            onProgress("${labelPrefix}$verb %$encPct…", mapped)
+        }
+
         if (format == "mp3") {
             val isVeryLong = clipDurationSec > 3600L || rawFile.length() > 60L * 1024L * 1024L
             val bitrate = if (forceUnifiedSpec) unifiedMp3Bitrate else when {
@@ -472,12 +598,12 @@ object MediaEngine {
             val channels = if (forceUnifiedSpec) unifiedMp3Channels else if (isVeryLong) "1" else "2"
 
             if (!forceUnifiedSpec && !needsLocalTrim && rawFile.extension.equals("mp3", ignoreCase = true) && !isVeryLong) {
-                onProgress("${labelPrefix}hazırlanıyor…", -1)
+                onProgress("${labelPrefix}hazırlanıyor…", progressEnd)
                 if (rawFile.renameTo(clipFile)) return
             }
 
-            onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP3 hazırlanıyor…", -1)
-            val args = mutableListOf("-hide_banner", "-loglevel", "error", "-y")
+            onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP3 hazırlanıyor…", progressStart)
+            val args = mutableListOf("-hide_banner", "-loglevel", "error", "-y", "-threads", "0")
             if (needsLocalTrim && clipDurationSec > 0L) {
                 args.addAll(listOf("-ss", startSec.toString()))
             }
@@ -489,24 +615,29 @@ object MediaEngine {
                 listOf(
                     "-vn",
                     "-c:a", "libmp3lame",
-                    "-compression_level", "7",
+                    "-compression_level", "9",
                     "-b:a", bitrate,
                     "-ar", "44100",
                     "-ac", channels,
                     clipFile.absolutePath
                 )
             )
-            runFfmpeg(appContext, args, rawFile.parentFile!!)
+            runFfmpeg(
+                appContext = appContext,
+                args = args,
+                cwd = rawFile.parentFile!!,
+                expectedDurationSec = clipDurationSec,
+                onEncodeProgress = emitEncodeProgress
+            )
         } else {
-            // Single-video MP4 keeps lossless fast path; multi-video MP4 normalizes to unified H.264/AAC spec
             if (!forceUnifiedSpec) {
                 if (!needsLocalTrim && rawFile.extension.equals("mp4", ignoreCase = true)) {
-                    onProgress("${labelPrefix}hazırlanıyor…", -1)
+                    onProgress("${labelPrefix}hazırlanıyor…", progressEnd)
                     if (rawFile.renameTo(clipFile)) return
                 }
 
-                onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP4 hazırlanıyor…", -1)
-                val copyArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y")
+                onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP4 hazırlanıyor…", progressStart)
+                val copyArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y", "-threads", "0")
                 if (needsLocalTrim && clipDurationSec > 0L) copyArgs.addAll(listOf("-ss", startSec.toString()))
                 copyArgs.addAll(listOf("-i", rawFile.absolutePath))
                 if (needsLocalTrim && clipDurationSec > 0L) copyArgs.addAll(listOf("-t", clipDurationSec.toString()))
@@ -520,7 +651,7 @@ object MediaEngine {
                     )
                 )
                 try {
-                    runFfmpeg(appContext, copyArgs, rawFile.parentFile!!)
+                    runFfmpeg(appContext, copyArgs, rawFile.parentFile!!, clipDurationSec, emitEncodeProgress)
                     if (clipFile.exists() && clipFile.length() > 0L) return
                 } catch (e: UserCanceledException) {
                     throw e
@@ -529,14 +660,13 @@ object MediaEngine {
                 }
             }
 
-            onProgress("${labelPrefix}video hazırlanıyor…", -1)
-            val transArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y")
+            onProgress("${labelPrefix}video hazırlanıyor…", progressStart)
+            val transArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y", "-threads", "0")
             if (needsLocalTrim && clipDurationSec > 0L) transArgs.addAll(listOf("-ss", startSec.toString()))
             transArgs.addAll(listOf("-i", rawFile.absolutePath))
             if (needsLocalTrim && clipDurationSec > 0L) transArgs.addAll(listOf("-t", clipDurationSec.toString()))
             transArgs.addAll(listOf("-map", "0:v:0", "-map", "0:a:0?"))
             if (forceUnifiedSpec) {
-                // Identical geometry, framerate, timescale, and audio params so multi-video concat is 100% glitch-free
                 transArgs.addAll(
                     listOf(
                         "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
@@ -559,7 +689,13 @@ object MediaEngine {
                     clipFile.absolutePath
                 )
             )
-            runFfmpeg(appContext, transArgs, rawFile.parentFile!!)
+            runFfmpeg(
+                appContext = appContext,
+                args = transArgs,
+                cwd = rawFile.parentFile!!,
+                expectedDurationSec = clipDurationSec,
+                onEncodeProgress = emitEncodeProgress
+            )
         }
     }
 
@@ -598,7 +734,29 @@ object MediaEngine {
         runFfmpeg(appContext, args, workDir)
     }
 
-    private fun runFfmpeg(appContext: Context, args: List<String>, cwd: File) {
+    private fun probeFileDurationSec(file: File): Long {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(file.absolutePath)
+            val ms = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            (ms / 1000L).coerceAtLeast(0L)
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            try {
+                mmr.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun runFfmpeg(
+        appContext: Context,
+        args: List<String>,
+        cwd: File,
+        expectedDurationSec: Long = 0L,
+        onEncodeProgress: ((Int) -> Unit)? = null
+    ) {
         checkCanceled()
         val nativeDir = File(appContext.applicationInfo.nativeLibraryDir)
         val ffmpegBin = File(nativeDir, "libffmpeg.so")
@@ -610,7 +768,13 @@ object MediaEngine {
         val ffmpegLibDir = File(baseDir, "packages/ffmpeg/usr/lib")
         val pythonLibDir = File(baseDir, "packages/python/usr/lib")
 
-        val pb = ProcessBuilder(listOf(ffmpegBin.absolutePath) + args)
+        val fullArgs = if (expectedDurationSec > 0L && onEncodeProgress != null) {
+            listOf(ffmpegBin.absolutePath, "-nostats", "-progress", "pipe:1") + args
+        } else {
+            listOf(ffmpegBin.absolutePath) + args
+        }
+
+        val pb = ProcessBuilder(fullArgs)
             .directory(cwd)
             .redirectErrorStream(true)
 
@@ -622,10 +786,24 @@ object MediaEngine {
         val proc = pb.start()
         activeFfmpegProcess.set(proc)
         val output = StringBuilder()
+        var lastPct = -1
+        val totalUs = expectedDurationSec * 1_000_000L
+
         try {
             proc.inputStream.bufferedReader().useLines { lines ->
                 lines.forEach { line ->
-                    if (output.length < 2000) output.append(line).append('\n')
+                    if (totalUs > 0L && onEncodeProgress != null && line.startsWith("out_time_us=")) {
+                        val us = line.substringAfter("out_time_us=").trim().toLongOrNull()
+                        if (us != null && us >= 0L) {
+                            val pct = ((us * 100L) / totalUs).toInt().coerceIn(0, 99)
+                            if (pct > lastPct) {
+                                lastPct = pct
+                                onEncodeProgress(pct)
+                            }
+                        }
+                    } else if (!line.contains('=') && output.length < 2000) {
+                        output.append(line).append('\n')
+                    }
                 }
             }
             val code = proc.waitFor()
@@ -633,6 +811,7 @@ object MediaEngine {
             if (code != 0) {
                 throw IOException("FFmpeg hatası ($code): ${output.toString().trim().take(240)}")
             }
+            onEncodeProgress?.invoke(100)
         } catch (_: InterruptedException) {
             proc.destroy()
             throw UserCanceledException()
