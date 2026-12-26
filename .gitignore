@@ -1,22 +1,16 @@
-node_modules/
-bin/
-.env*
-.firebaserc
-.venv/
-venv/
-__pycache__/
-*.pyc
-.cache/
-*.mp3
-*.mp4
-*.log
-.DS_Store
-public/vendor/ffmpeg/
-android/local.properties
+# Derleme çıktıları
 android/.gradle/
 android/build/
 android/app/build/
+android/local.properties
+*.apk
+
+# İmza: asla depoya girmez
 *.jks
 *.keystore
-*.apk
-public/apk/
+keystore.properties
+
+.DS_Store
+.idea/
+*.iml
+*.log
