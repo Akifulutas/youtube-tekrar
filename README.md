@@ -16,7 +16,7 @@ Her şey telefonunda olur: hesap, reklam ve takip yoktur. Uygulama yalnızca You
 
 ### Kurulum
 
-1. [Son sürümden](https://github.com/Akifulutas/youtube-tekrar/releases/latest) `Ezberle.apk` dosyasını indir. Android 7.0 ve üstü her telefonda çalışır.
+1. [Son sürümden](https://github.com/Akifulutas/youtube-tekrar/releases/latest) `Ezberle-arm64.apk` dosyasını indir. Android 7.0 ve üstü, 64 bit telefonlarda çalışır (son yıllardaki telefonların neredeyse hepsi).
 2. Dosyayı aç. Android sorarsa tarayıcına "bilinmeyen uygulama yükleme" izni ver.
 3. Güncellerken eski uygulamayı silme, yenisini üzerine kur.
 
@@ -36,7 +36,7 @@ Everything happens on your phone: no account, no ads, no tracking. The app only 
 
 ### Install
 
-1. Download `Ezberle.apk` from the [latest release](https://github.com/Akifulutas/youtube-tekrar/releases/latest). It runs on every phone with Android 7.0 or newer.
+1. Download `Ezberle-arm64.apk` from the [latest release](https://github.com/Akifulutas/youtube-tekrar/releases/latest). It runs on 64-bit phones with Android 7.0 or newer (nearly every phone of recent years).
 2. Open the file. If Android asks, allow your browser to install unknown apps.
 3. To update, install the new version over the old one. Do not uninstall first.
 
@@ -50,7 +50,7 @@ JDK 17 veya 21 ve Android SDK 35 gerekir (en kolayı Android Studio).
 cd android
 ./gradlew testDebugUnitTest          # birim testleri
 ./gradlew assembleShrunk             # yayınla aynı kod, emülatörde denemek için
-tools/release.sh                     # test + imzalı APK'lar + sertifika kontrolü
+tools/release.sh                     # test + imzalı APK + sertifika kontrolü
 tools/release.sh --publish notlar.md # ayrıca GitHub Release oluşturur
 ```
 

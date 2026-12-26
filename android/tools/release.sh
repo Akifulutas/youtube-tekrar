@@ -22,7 +22,7 @@ OUT="$(cd ../.. && pwd)/apk/$VERSION"
 mkdir -p "$OUT"
 # İmza anahtarı yoksa Gradle "-unsigned" APK üretir ve bu dosyalar hiç oluşmaz
 publish=()
-for pair in "universal:Ezberle.apk" "arm64-v8a:Ezberle-arm64.apk"; do
+for pair in "arm64-v8a:Ezberle-arm64.apk"; do
   apk="app/build/outputs/apk/release/app-${pair%%:*}-release.apk"
   if ! "$APKSIGNER" verify --print-certs "$apk" | grep -q "certificate SHA-256 digest: $CERT"; then
     echo "DUR: $apk doğru anahtarla imzalanmamış. Yayınlama." >&2
@@ -31,7 +31,7 @@ for pair in "universal:Ezberle.apk" "arm64-v8a:Ezberle-arm64.apk"; do
   cp "$apk" "$OUT/${pair#*:}"
   publish+=("$OUT/${pair#*:}")
 done
-(cd "$OUT" && shasum -a 256 Ezberle*.apk | tee SHA256SUMS.txt)
+(cd "$OUT" && shasum -a 256 Ezberle-arm64.apk | tee SHA256SUMS.txt)
 publish+=("$OUT/SHA256SUMS.txt")
 echo "Hazır: $VERSION  $OUT"
 
