@@ -2,7 +2,6 @@
   --bg: #f6f5f1;
   --surface: #ffffff;
   --surface-muted: #f0efe9;
-  --surface-hover: #eae8e1;
   --ink: #141413;
   --ink-secondary: #686762;
   --ink-muted: #98968f;
@@ -57,7 +56,7 @@ body {
 
 .card {
   width: 100%;
-  max-width: 440px;
+  max-width: 448px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
@@ -65,7 +64,7 @@ body {
   padding: 32px 28px 28px;
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 20px;
 }
 
 .title {
@@ -90,6 +89,104 @@ body {
   letter-spacing: -0.005em;
 }
 
+.ext-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 0.9rem;
+  font-weight: 500;
+  transition: border-color 140ms ease, background-color 140ms ease, transform 110ms ease;
+}
+
+.ext-link:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+}
+
+.ext-link:active {
+  transform: scale(0.99);
+}
+
+.ext-link:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.ext-arrow {
+  font-size: 0.9rem;
+  color: var(--ink-muted);
+}
+
+.dropzone {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 14px;
+  border-radius: var(--radius-control);
+  border: 1px dashed var(--border-strong);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.dropzone:hover {
+  border-color: var(--ink);
+  background: var(--surface-muted);
+}
+
+.dropzone.is-dragover {
+  border-style: solid;
+  border-color: var(--ink);
+  background: var(--surface-muted);
+  box-shadow: 0 0 0 3px rgba(20, 20, 19, 0.08);
+}
+
+.dropzone.has-file {
+  border-style: solid;
+  border-color: var(--border-strong);
+}
+
+.dropzone:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.file-native {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.dropzone-text {
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.dropzone-hint {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--ink-muted);
+  letter-spacing: 0.02em;
+}
+
 .input {
   width: 100%;
   height: 46px;
@@ -101,7 +198,7 @@ body {
   font-family: inherit;
   font-size: 0.9375rem;
   outline: none;
-  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .input::placeholder {
@@ -167,10 +264,10 @@ body {
   font-size: 0.875rem;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease, opacity 150ms ease;
 }
 
-.seg-btn:hover:not(.is-active) {
+.seg-btn:hover:not(.is-active):not(:disabled) {
   color: var(--ink);
 }
 
@@ -178,6 +275,11 @@ body {
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow-seg);
+}
+
+.seg-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 .seg-btn:focus-visible {
@@ -324,8 +426,8 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 14px;
-  flex: 0 0 46%;
+  padding: 0 12px 0 14px;
+  flex: 0 0 37%;
   min-width: 0;
 }
 
@@ -368,9 +470,9 @@ body {
 .repeat-output {
   flex: 1;
   min-width: 0;
-  padding: 0 14px;
+  padding: 0 14px 0 12px;
   text-align: right;
-  font-size: 0.875rem;
+  font-size: 0.84rem;
   font-weight: 500;
   color: var(--ink);
   white-space: nowrap;
@@ -464,12 +566,12 @@ body {
   }
 
   .repeat-input-wrap {
-    flex: 0 0 42%;
-    padding: 0 12px;
+    flex: 0 0 36%;
+    padding: 0 10px 0 12px;
   }
 
   .repeat-output {
-    padding: 0 12px;
-    font-size: 0.8125rem;
+    padding: 0 12px 0 10px;
+    font-size: 0.8rem;
   }
 }

@@ -1,11 +1,17 @@
 'use strict';
 
 (() => {
+  const MAX_UPLOAD_BYTES = 180 * 1024 * 1024;
+  const CHUNK_SIZE = 6 * 1024 * 1024; // 6 MiB chunks (safe below Cloud Run 32 MiB HTTP/1.1 cap)
+
   const form = document.getElementById('loop-form');
-  const urlInput = document.getElementById('url-input');
-  const videoMeta = document.getElementById('video-meta');
-  const videoTitle = document.getElementById('video-title');
-  const videoDurationEl = document.getElementById('video-duration');
+  const dropzone = document.getElementById('file-dropzone');
+  const fileInput = document.getElementById('file-input');
+  const dropzoneText = document.getElementById('dropzone-text');
+  const dropzoneHint = document.getElementById('dropzone-hint');
+  const fileMeta = document.getElementById('file-meta');
+  const fileNameEl = document.getElementById('file-name');
+  const fileDurationEl = document.getElementById('file-duration');
 
   const modeFullBtn = document.getElementById('mode-full');
   const modeRangeBtn = document.getElementById('mode-range');
@@ -32,43 +38,11 @@
   const state = {
     mode: 'full',
     format: 'mp3',
-    videoId: null,
-    videoDuration: null,
+    file: null,
+    duration: null,
+    hasVideo: true,
     busy: false,
-    infoTimer: null,
-    infoAbort: null,
   };
-
-  function extractYouTubeId(raw) {
-    if (!raw) return null;
-    const trimmed = raw.trim();
-    if (/^[A-Za-z0-9_-]{11}$/.test(trimmed)) return trimmed;
-    let u;
-    try {
-      u = new URL(trimmed);
-    } catch {
-      try {
-        u = new URL(`https://${trimmed}`);
-      } catch {
-        return null;
-      }
-    }
-    const host = u.hostname.toLowerCase().replace(/^www\./, '');
-    let id = null;
-    if (host === 'youtu.be') {
-      id = u.pathname.split('/').filter(Boolean)[0] || null;
-    } else if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
-      if (u.pathname === '/watch') {
-        id = u.searchParams.get('v');
-      } else {
-        const parts = u.pathname.split('/').filter(Boolean);
-        if (parts.length >= 2 && ['shorts', 'embed', 'live', 'v'].includes(parts[0])) {
-          id = parts[1];
-        }
-      }
-    }
-    return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
-  }
 
   function formatClock(totalSeconds) {
     const s = Math.max(0, Math.floor(totalSeconds));
@@ -86,7 +60,6 @@
     const clean = text.trim();
     if (!clean) return null;
     if (/^\d+$/.test(clean)) {
-      // Plain number treated as minutes for convenience when user types e.g. "5"
       return parseInt(clean, 10) * 60;
     }
     const parts = clean.split(':').map((p) => p.trim());
@@ -116,15 +89,17 @@
     }
     if (h === 0) {
       const hrStr = hoursFloat.toFixed(2).replace('.', ',');
-      return s > 0 ? `${m} dk ${s} sn · ${hrStr} saat` : `${m} dk · ${hrStr} saat`;
+      return `${m} dk · ${hrStr} saat`;
     }
-    if (m === 0 && s === 0) {
+    if (m === 0) {
       return `${h} saat`;
     }
-    if (s === 0) {
-      return `${h} saat ${m} dk`;
-    }
-    return `${h} sa ${m} dk ${s} sn`;
+    return `${h} saat ${m} dk`;
+  }
+
+  function formatSize(bytes) {
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
   }
 
   function setStatus(msg) {
@@ -146,7 +121,7 @@
 
   function getClipSeconds() {
     if (state.mode === 'full') {
-      return state.videoDuration && state.videoDuration > 0 ? state.videoDuration : null;
+      return state.duration && state.duration > 0 ? state.duration : null;
     }
     const startSec = parseClock(startInput.value);
     const endSec = parseClock(endInput.value);
@@ -176,10 +151,8 @@
     const max = Number(sliderStart.max) || 1;
     const s = Number(sliderStart.value);
     const e = Number(sliderEnd.value);
-    const leftPct = (s / max) * 100;
-    const rightPct = 100 - (e / max) * 100;
-    sliderFill.style.left = `${leftPct}%`;
-    sliderFill.style.right = `${rightPct}%`;
+    sliderFill.style.left = `${(s / max) * 100}%`;
+    sliderFill.style.right = `${100 - (e / max) * 100}%`;
   }
 
   function syncSlidersToDuration(duration) {
@@ -211,13 +184,14 @@
     modeRangeBtn.classList.toggle('is-active', isRange);
     modeRangeBtn.setAttribute('aria-checked', String(isRange));
     rangePanel.hidden = !isRange;
-    if (isRange && state.videoDuration) {
-      syncSlidersToDuration(state.videoDuration);
+    if (isRange && state.duration) {
+      syncSlidersToDuration(state.duration);
     }
     updateTotalDuration();
   }
 
   function setFormat(format) {
+    if (format === 'mp4' && !state.hasVideo) return;
     state.format = format;
     const isMp3 = format === 'mp3';
     formatMp3Btn.classList.toggle('is-active', isMp3);
@@ -226,159 +200,118 @@
     formatMp4Btn.setAttribute('aria-checked', String(!isMp3));
   }
 
-  let ytApiPromise = null;
-  function loadYouTubeIframeApi() {
-    if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
-    if (ytApiPromise) return ytApiPromise;
-    ytApiPromise = new Promise((resolve, reject) => {
-      const prev = window.onYouTubeIframeAPIReady;
-      window.onYouTubeIframeAPIReady = () => {
-        if (typeof prev === 'function') prev();
-        resolve(window.YT);
-      };
-      const script = document.createElement('script');
-      script.src = 'https://www.youtube.com/iframe_api';
-      script.async = true;
-      script.onerror = () => reject(new Error('YT API load failed'));
-      document.head.appendChild(script);
-      setTimeout(() => reject(new Error('YT API timeout')), 8000);
-    });
-    return ytApiPromise;
-  }
-
-  async function fetchDurationInBrowser(videoId) {
-    const YT = await loadYouTubeIframeApi();
+  function probeLocalMedia(file) {
     return new Promise((resolve) => {
-      const holder = document.createElement('div');
-      holder.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px;top:0;';
-      const target = document.createElement('div');
-      holder.appendChild(target);
-      document.body.appendChild(holder);
+      const objectUrl = URL.createObjectURL(file);
+      const isAudioHint = file.type.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(file.name);
+      const el = document.createElement(isAudioHint ? 'audio' : 'video');
+      el.preload = 'metadata';
+      el.muted = true;
 
-      let settled = false;
-      let player = null;
-      const done = (result) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        try { if (player && player.destroy) player.destroy(); } catch { /* ignore */ }
-        holder.remove();
+      let done = false;
+      const finish = (result) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        el.removeAttribute('src');
+        el.load();
+        URL.revokeObjectURL(objectUrl);
         resolve(result);
       };
 
-      const timeout = setTimeout(() => done(null), 8000);
+      const timer = setTimeout(() => finish({ duration: null, hasVideo: !isAudioHint }), 6000);
 
-      player = new YT.Player(target, {
-        width: '1',
-        height: '1',
-        videoId,
-        playerVars: { autoplay: 0, controls: 0, modestbranding: 1 },
-        events: {
-          onReady: (ev) => {
-            const dur = Math.round(Number(ev.target.getDuration()) || 0);
-            const vdata = ev.target.getVideoData ? ev.target.getVideoData() : null;
-            if (dur > 0) {
-              done({ duration: dur, title: vdata && vdata.title ? vdata.title : null });
-            } else {
-              setTimeout(() => {
-                const dur2 = Math.round(Number(ev.target.getDuration()) || 0);
-                done(dur2 > 0 ? { duration: dur2, title: vdata && vdata.title ? vdata.title : null } : null);
-              }, 700);
-            }
-          },
-          onError: () => done(null),
-        },
-      });
+      el.onloadedmetadata = () => {
+        const dur = Number.isFinite(el.duration) && el.duration > 0 ? Math.round(el.duration) : null;
+        const hasVideo = !isAudioHint && el.videoWidth > 0;
+        finish({ duration: dur, hasVideo });
+      };
+
+      el.onerror = () => finish({ duration: null, hasVideo: !isAudioHint });
+      el.src = objectUrl;
     });
   }
 
-  async function lookupVideoInfo(url, videoId) {
-    if (state.infoAbort) state.infoAbort.abort();
-    const abort = new AbortController();
-    state.infoAbort = abort;
-
-    videoMeta.hidden = false;
-    videoTitle.textContent = 'Süre alınıyor…';
-    videoDurationEl.textContent = '…';
-
-    try {
-      const res = await fetch(`/api/info?url=${encodeURIComponent(url)}`, {
-        signal: abort.signal,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (state.videoId !== videoId) return;
-
-      let title = data && data.title ? data.title : null;
-      let duration = data && data.duration ? Number(data.duration) : null;
-
-      if (!duration) {
-        const browserInfo = await fetchDurationInBrowser(videoId).catch(() => null);
-        if (state.videoId !== videoId) return;
-        if (browserInfo && browserInfo.duration) {
-          duration = browserInfo.duration;
-          if (!title && browserInfo.title) title = browserInfo.title;
-        }
-      }
-
-      if (!duration && !title) {
-        throw new Error(data.error || 'Video bilgisi alınamadı.');
-      }
-
-      state.videoDuration = duration;
-      videoTitle.textContent = title || `YouTube (${videoId})`;
-      videoDurationEl.textContent = duration ? formatClock(duration) : '—';
-      videoMeta.hidden = false;
-
-      if (duration) {
-        startInput.value = formatClock(0);
-        endInput.value = formatClock(duration);
-        syncSlidersToDuration(duration);
-      } else {
-        sliderWrap.hidden = true;
-      }
-      setStatus('');
-      updateTotalDuration();
-    } catch (err) {
-      if (err.name === 'AbortError') return;
-      state.videoDuration = null;
-      videoMeta.hidden = true;
-      sliderWrap.hidden = true;
-      updateTotalDuration();
-    }
-  }
-
-  function handleUrlChange() {
+  async function selectFile(file) {
     setStatus('');
-    const raw = urlInput.value.trim();
-    const id = extractYouTubeId(raw);
+    if (!file) return;
 
-    if (state.infoTimer) clearTimeout(state.infoTimer);
+    if (file.size <= 0) {
+      setStatus('Seçilen dosya boş.');
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setStatus(`Dosya en fazla ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB olabilir.`);
+      return;
+    }
 
-    if (!id) {
-      state.videoId = null;
-      state.videoDuration = null;
-      videoMeta.hidden = true;
+    state.file = file;
+    dropzone.classList.add('has-file');
+    dropzoneText.textContent = 'Başka dosya seç';
+    dropzoneHint.textContent = formatSize(file.size);
+
+    fileMeta.hidden = false;
+    fileNameEl.textContent = file.name;
+    fileDurationEl.textContent = '…';
+
+    const info = await probeLocalMedia(file);
+    if (state.file !== file) return;
+
+    state.duration = info.duration;
+    state.hasVideo = info.hasVideo;
+
+    formatMp4Btn.disabled = !info.hasVideo;
+    formatMp4Btn.title = info.hasVideo ? '' : 'MP4 çıktısı için video dosyası seç';
+    if (!info.hasVideo && state.format === 'mp4') {
+      setFormat('mp3');
+    }
+
+    if (info.duration) {
+      fileDurationEl.textContent = formatClock(info.duration);
+      startInput.value = formatClock(0);
+      endInput.value = formatClock(info.duration);
+      syncSlidersToDuration(info.duration);
+    } else {
+      fileDurationEl.textContent = '—';
       sliderWrap.hidden = true;
-      updateTotalDuration();
-      return;
     }
 
-    if (id === state.videoId && state.videoDuration) {
-      return;
-    }
-
-    state.videoId = id;
-    state.videoDuration = null;
     updateTotalDuration();
-
-    state.infoTimer = setTimeout(() => {
-      lookupVideoInfo(raw, id);
-    }, 280);
   }
 
-  urlInput.addEventListener('input', handleUrlChange);
-  urlInput.addEventListener('paste', () => {
-    setTimeout(handleUrlChange, 0);
+  dropzone.addEventListener('click', () => {
+    if (!state.busy) fileInput.click();
+  });
+
+  dropzone.addEventListener('keydown', (ev) => {
+    if ((ev.key === 'Enter' || ev.key === ' ') && !state.busy) {
+      ev.preventDefault();
+      fileInput.click();
+    }
+  });
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (file) selectFile(file);
+  });
+
+  ['dragenter', 'dragover'].forEach((evt) => {
+    dropzone.addEventListener(evt, (ev) => {
+      ev.preventDefault();
+      dropzone.classList.add('is-dragover');
+    });
+  });
+
+  ['dragleave', 'drop'].forEach((evt) => {
+    dropzone.addEventListener(evt, (ev) => {
+      ev.preventDefault();
+      dropzone.classList.remove('is-dragover');
+    });
+  });
+
+  dropzone.addEventListener('drop', (ev) => {
+    const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (file && !state.busy) selectFile(file);
   });
 
   modeFullBtn.addEventListener('click', () => setMode('full'));
@@ -389,7 +322,7 @@
 
   startInput.addEventListener('input', () => {
     const sec = parseClock(startInput.value);
-    if (sec !== null && state.videoDuration) {
+    if (sec !== null && state.duration) {
       const clamped = Math.max(0, Math.min(sec, Number(sliderEnd.value) - 1));
       sliderStart.value = String(clamped);
       updateSliderVisual();
@@ -399,8 +332,8 @@
 
   endInput.addEventListener('input', () => {
     const sec = parseClock(endInput.value);
-    if (sec !== null && state.videoDuration) {
-      const clamped = Math.min(state.videoDuration, Math.max(sec, Number(sliderStart.value) + 1));
+    if (sec !== null && state.duration) {
+      const clamped = Math.min(state.duration, Math.max(sec, Number(sliderStart.value) + 1));
       sliderEnd.value = String(clamped);
       updateSliderVisual();
     }
@@ -438,11 +371,9 @@
     if (state.busy) return;
     setStatus('');
 
-    const rawUrl = urlInput.value.trim();
-    const id = extractYouTubeId(rawUrl);
-    if (!id) {
-      setStatus('Geçerli bir YouTube bağlantısı gir.');
-      urlInput.focus();
+    if (!state.file) {
+      setStatus('Önce 2. adımdan bir MP3 veya MP4 dosyası yükle.');
+      dropzone.focus();
       return;
     }
 
@@ -454,7 +385,6 @@
     }
 
     const payload = {
-      url: rawUrl,
       mode: state.mode,
       repeats,
       format: state.format,
@@ -471,32 +401,67 @@
         setStatus('Bitiş süresi başlangıç süresinden büyük olmalıdır.');
         return;
       }
-      if (state.videoDuration && endSec > state.videoDuration) {
-        setStatus(`Bitiş süresi video süresini (${formatClock(state.videoDuration)}) aşamaz.`);
+      if (state.duration && endSec > state.duration) {
+        setStatus(`Bitiş süresi dosya süresini (${formatClock(state.duration)}) aşamaz.`);
         return;
       }
       payload.start = startSec;
       payload.end = endSec;
     }
 
-    setBusy(true, 'Hazırlanıyor…');
+    setBusy(true, 'Yükleniyor…');
 
     try {
-      const res = await fetch('/api/prepare', {
+      const initRes = await fetch('/api/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: state.file.name,
+          size: state.file.size,
+          mimeType: state.file.type || '',
+        }),
+      });
+      const initData = await initRes.json().catch(() => ({}));
+      if (!initRes.ok) {
+        throw new Error(initData.error || 'Yükleme başlatılamadı.');
+      }
+
+      const { jobId } = initData;
+
+      const totalSize = state.file.size;
+      let offset = 0;
+      while (offset < totalSize) {
+        const end = Math.min(offset + CHUNK_SIZE, totalSize);
+        const slice = state.file.slice(offset, end);
+        const chunkRes = await fetch(`/api/upload/chunk/${encodeURIComponent(jobId)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: slice,
+        });
+        if (!chunkRes.ok) {
+          const errData = await chunkRes.json().catch(() => ({}));
+          throw new Error(errData.error || 'Dosya yüklenemedi.');
+        }
+        offset = end;
+        const pct = Math.min(100, Math.round((offset / totalSize) * 100));
+        setBusy(true, `Yükleniyor %${pct}…`);
+      }
+
+      setBusy(true, 'Hazırlanıyor…');
+      const procRes = await fetch(`/api/upload/process/${encodeURIComponent(jobId)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'İndirme hazırlanamadı.');
+      const procData = await procRes.json().catch(() => ({}));
+      if (!procRes.ok) {
+        throw new Error(procData.error || 'Dosya işlenemedi.');
       }
 
       setBusy(true, 'İndiriliyor…');
-
       const link = document.createElement('a');
-      link.href = `/api/file/${encodeURIComponent(data.jobId)}`;
-      link.download = data.filename || `youtube.${state.format}`;
+      link.href = `/api/file/${encodeURIComponent(procData.jobId)}`;
+      link.download = procData.filename || `tekrar.${state.format}`;
       document.body.appendChild(link);
       link.click();
       link.remove();

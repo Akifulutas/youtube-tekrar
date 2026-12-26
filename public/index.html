@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>YouTube Tekrar</title>
-  <meta name="description" content="YouTube videolarının tamamını veya seçtiğin dakika aralığını dilediğin kadar tekrarlayıp MP3 ya da MP4 olarak indir.">
+  <meta name="description" content="YouTube videonu veya ses kaydını indir, buraya yükle; tamamını ya da seçtiğin dakika aralığını dilediğin kadar tekrarlayıp MP3 veya MP4 olarak indir.">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -15,28 +16,43 @@
     <form id="loop-form" class="card" novalidate>
       <h1 id="app-title" class="title">YouTube Tekrar</h1>
 
-      <!-- 1. YouTube Link -->
+      <!-- 1. Adım: yt1s üzerinden indir -->
       <section class="field">
-        <label for="url-input" class="label">YouTube linki</label>
-        <input
-          id="url-input"
-          name="url"
-          type="url"
-          class="input"
-          placeholder="https://youtube.com/watch?v=..."
-          autocomplete="off"
-          spellcheck="false"
-          required
+        <span class="label">1. Önce YouTube'dan videoyu veya sesi indir</span>
+        <a
+          id="yt1s-link"
+          href="https://yt1s.com.co/en230/"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="ext-link"
         >
-        <div id="video-meta" class="meta" aria-live="polite" hidden>
-          <span id="video-title" class="meta-title"></span>
-          <span id="video-duration" class="meta-duration mono"></span>
+          <span>yt1s.com.co üzerinden indir</span>
+          <span class="ext-arrow" aria-hidden="true">↗</span>
+        </a>
+      </section>
+
+      <!-- 2. Adım: İndirilen dosyayı yükle -->
+      <section class="field">
+        <label for="file-input" class="label">2. İndirdiğin dosyayı buraya yükle</label>
+        <div id="file-dropzone" class="dropzone" tabindex="0" role="button" aria-label="MP3 veya MP4 dosyası seç">
+          <input
+            id="file-input"
+            type="file"
+            class="file-native"
+            accept="audio/*,video/*,.mp3,.mp4,.m4a,.wav,.webm,.ogg,.aac,.mov,.mkv"
+          >
+          <span id="dropzone-text" class="dropzone-text">Dosya seç veya buraya bırak</span>
+          <span id="dropzone-hint" class="dropzone-hint">MP3 · MP4</span>
+        </div>
+        <div id="file-meta" class="meta" aria-live="polite" hidden>
+          <span id="file-name" class="meta-title"></span>
+          <span id="file-duration" class="meta-duration mono"></span>
         </div>
       </section>
 
-      <!-- 2. Süre Seçimi -->
+      <!-- 3. Adım: Süre Seçimi -->
       <section class="field">
-        <span class="label" id="mode-label">Süre</span>
+        <span class="label" id="mode-label">3. Süre</span>
         <div class="segmented" role="radiogroup" aria-labelledby="mode-label">
           <button type="button" id="mode-full" class="seg-btn is-active" role="radio" aria-checked="true" data-mode="full">
             Videonun tamamı
@@ -85,9 +101,9 @@
         </div>
       </section>
 
-      <!-- 3. Tekrar Sayısı ve Toplam Süre -->
+      <!-- 4. Adım: Tekrar Sayısı ve Toplam Süre -->
       <section class="field">
-        <label for="repeat-input" class="label">Kaç tekrar</label>
+        <label for="repeat-input" class="label">4. Kaç tekrar</label>
         <div class="repeat-row">
           <div class="repeat-input-wrap">
             <input
@@ -109,9 +125,9 @@
         </div>
       </section>
 
-      <!-- 4. Format -->
+      <!-- 5. Adım: Format -->
       <section class="field">
-        <span class="label" id="format-label">Format</span>
+        <span class="label" id="format-label">5. Format</span>
         <div class="segmented" role="radiogroup" aria-labelledby="format-label">
           <button type="button" id="format-mp3" class="seg-btn is-active" role="radio" aria-checked="true" data-format="mp3">
             MP3
@@ -122,7 +138,7 @@
         </div>
       </section>
 
-      <!-- 5. Tek İndir Tuşu -->
+      <!-- Tek İndir Tuşu -->
       <div class="action">
         <button id="download-btn" type="submit" class="download-btn">
           <span id="download-spinner" class="spinner" aria-hidden="true" hidden></span>

@@ -1,4 +1,7 @@
 .git/
+bin/
+docs/
+.github/
 .env*
 .venv/
 venv/
