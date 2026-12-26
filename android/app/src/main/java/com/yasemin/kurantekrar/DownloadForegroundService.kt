@@ -29,7 +29,8 @@ sealed class JobState {
         val uri: Uri,
         val displayName: String,
         val mimeType: String,
-        val sizeBytes: Long
+        val sizeBytes: Long,
+        val libraryItem: LibraryItem? = null
     ) : JobState()
     data class Error(val message: String) : JobState()
 }
@@ -100,11 +101,22 @@ class DownloadForegroundService : Service() {
                                 updateNotification(text, pct)
                             }
                         )
+                        val libItem = LibraryRepository.recordGeneratedItem(
+                            context = applicationContext,
+                            title = result.title,
+                            displayName = result.displayName,
+                            uri = result.uri,
+                            mimeType = result.mimeType,
+                            estimatedDurationSec = result.estimatedDurationSec,
+                            sizeBytes = result.sizeBytes,
+                            repeats = result.repeats
+                        )
                         _state.value = JobState.Success(
                             uri = result.uri,
                             displayName = result.displayName,
                             mimeType = result.mimeType,
-                            sizeBytes = result.sizeBytes
+                            sizeBytes = result.sizeBytes,
+                            libraryItem = libItem
                         )
                     } catch (_: MediaEngine.UserCanceledException) {
                         _state.value = JobState.Idle

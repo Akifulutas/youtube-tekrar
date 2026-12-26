@@ -36,19 +36,19 @@ class DualRangeSliderView @JvmOverloads constructor(
     private val touchSlopRadiusPx = 28f * density
 
     private val trackBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFF0EFE9.toInt()
+        color = 0xFFF2E7D8.toInt()
         style = Paint.Style.FILL
     }
     private val trackFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF141413.toInt()
+        color = 0xFF8C3E46.toInt()
         style = Paint.Style.FILL
     }
     private val thumbFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFFFF.toInt()
+        color = 0xFFFFFDF8.toInt()
         style = Paint.Style.FILL
     }
     private val thumbStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF141413.toInt()
+        color = 0xFF8C3E46.toInt()
         style = Paint.Style.STROKE
         strokeWidth = thumbStrokePx
     }

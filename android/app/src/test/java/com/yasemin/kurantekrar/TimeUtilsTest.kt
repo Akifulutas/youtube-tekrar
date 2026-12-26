@@ -62,4 +62,16 @@ class TimeUtilsTest {
         assertEquals(1898L to 1899L, TimeUtils.clampRange(5000L, 9999L, 1899L))
         assertEquals(300L to 301L, TimeUtils.clampRange(300L, 120L, 1899L))
     }
+
+    @Test
+    fun libraryMetadataHelpers() {
+        assertEquals("24Cuz Hizli Mukabele", LibraryRepository.cleanTitleFromFilename("24Cuz-Hizli-Mukabele-5x.mp3"))
+        assertEquals(5, LibraryRepository.extractRepeatsFromFilename("24Cuz-Hizli-Mukabele-5x.mp3"))
+        assertEquals(1, LibraryRepository.extractRepeatsFromFilename("Yasin-Suresi.mp4"))
+
+        val mp3 = LibraryItem("1", "Yasin", "yasin.mp3", "content://1", "audio/mpeg", 120L, 1024L, 2, 1L)
+        val mp4 = LibraryItem("2", "Mulk", "mulk.mp4", "content://2", "video/mp4", 180L, 2048L, 3, 2L)
+        assertEquals(false, mp3.isVideo)
+        assertEquals(true, mp4.isVideo)
+    }
 }

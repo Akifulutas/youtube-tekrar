@@ -13,8 +13,8 @@ android {
         applicationId = "com.yasemin.kurantekrar"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "2.0.0"
 
         // Strip 80+ unused locale resource tables from dependencies
         resourceConfigurations += listOf("tr")
@@ -108,6 +108,11 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid") {
         exclude(group = "androidx.appcompat", module = "appcompat")
     }
+
+    // Open-source Jetpack Media3 core (ExoPlayer + MediaSessionService) for ultra-fast local MP3/MP4 & lock-screen playback (no bloated media3-ui)
+    val media3Version = "1.5.1"
+    implementation("androidx.media3:media3-exoplayer:$media3Version")
+    implementation("androidx.media3:media3-session:$media3Version")
 
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.2")

@@ -37,9 +37,12 @@ data class VideoSourceSpec(
 
 data class DownloadOutput(
     val uri: Uri,
+    val title: String,
     val displayName: String,
     val mimeType: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val estimatedDurationSec: Long,
+    val repeats: Int
 )
 
 object MediaEngine {
@@ -329,12 +332,21 @@ object MediaEngine {
                 throw IOException("Birleşik dosya oluşturulamadı.")
             }
 
-            onProgress("İndirilenler'e kaydediliyor…", 98)
-            val firstTitle = resolvedMeta.firstOrNull()?.first.orEmpty().ifEmpty { "kuran" }
-            val combinedTitle = if (isMulti) "$firstTitle ve ${sources.size - 1} video" else firstTitle
+            onProgress("Kütüphaneye kaydediliyor…", 98)
+            val firstTitle = resolvedMeta.firstOrNull()?.first.orEmpty().ifEmpty { "Kuran kaydı" }
+            val combinedTitle = if (isMulti) "$firstTitle + ${sources.size - 1} video" else firstTitle
             val outName = TimeUtils.sanitizeFilename(combinedTitle, repeats, clipExt)
             val mimeType = if (format == "mp3") "audio/mpeg" else "video/mp4"
-            return saveToDownloads(appContext, finalTempFile, outName, mimeType)
+            val estimatedTotalSec = totalOnePassSec * repeats.coerceAtLeast(1)
+            return saveToDownloads(
+                appContext = appContext,
+                srcFile = finalTempFile,
+                title = combinedTitle,
+                displayName = outName,
+                mimeType = mimeType,
+                estimatedDurationSec = estimatedTotalSec,
+                repeats = repeats
+            )
         } finally {
             activeYtdlpProcessId.set(null)
             activeFfmpegProcess.set(null)
@@ -632,8 +644,11 @@ object MediaEngine {
     private fun saveToDownloads(
         appContext: Context,
         srcFile: File,
+        title: String,
         displayName: String,
-        mimeType: String
+        mimeType: String,
+        estimatedDurationSec: Long,
+        repeats: Int
     ): DownloadOutput {
         val sizeBytes = srcFile.length()
 
@@ -666,7 +681,15 @@ object MediaEngine {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
                 resolver.update(uri, doneValues, null, null)
-                return DownloadOutput(uri, displayName, mimeType, sizeBytes)
+                return DownloadOutput(
+                    uri = uri,
+                    title = title,
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    sizeBytes = sizeBytes,
+                    estimatedDurationSec = estimatedDurationSec,
+                    repeats = repeats
+                )
             } catch (err: Throwable) {
                 try {
                     resolver.delete(uri, null, null)
@@ -715,7 +738,15 @@ object MediaEngine {
                 "${appContext.packageName}.fileprovider",
                 destFile
             )
-            return DownloadOutput(uri, destFile.name, mimeType, sizeBytes)
+            return DownloadOutput(
+                uri = uri,
+                title = title,
+                displayName = destFile.name,
+                mimeType = mimeType,
+                sizeBytes = sizeBytes,
+                estimatedDurationSec = estimatedDurationSec,
+                repeats = repeats
+            )
         }
     }
 

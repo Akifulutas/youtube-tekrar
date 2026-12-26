@@ -2,7 +2,9 @@ package com.yasemin.kurantekrar
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,13 +17,17 @@ import android.os.Looper
 import android.os.Process
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -29,30 +35,51 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.yasemin.kurantekrar.databinding.ActivityMainBinding
 import com.yasemin.kurantekrar.databinding.ItemVideoSourceBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var libraryAdapter: LibraryAdapter
 
-    private var appMode: String = "single" // "single" | "multi"
-    private var mode: String = "full"      // single mode: "full" | "range"
-    private var format: String = "mp3"     // "mp3" | "mp4"
+    // Top-level navigation: 0 = Kütüphanem (default on launch), 1 = Yenisini üret
+    private var activeTab: Int = TAB_LIBRARY
+    private var format: String = "mp3"
+    private var suppressRepeatCallbacks = false
 
-    private var videoTitle: String? = null
-    private var videoDurationSec: Long? = null
-    private var lastFetchedUrl: String? = null
-    private var fetchJob: Job? = null
-    private var suppressRangeCallbacks = false
+    private val videoItems = mutableListOf<VideoItemController>()
+    private var libraryItems: List<LibraryItem> = emptyList()
 
-    private val multiItems = mutableListOf<MultiItemController>()
+    // Media3 controller state (connected to KuranPlaybackService for screen-off playback)
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var mediaController: MediaController? = null
+    private var pendingPlayRequest: Pair<LibraryItem, Boolean>? = null
+    private var isPlayerOverlayOpen = false
+    private var isUserSeeking = false
+    private var progressLoopJob: Job? = null
+    private var lastVideoWidth = 0
+    private var lastVideoHeight = 0
+
     private val easeOut = DecelerateInterpolator(1.6f)
+    private val speeds = floatArrayOf(1.0f, 1.25f, 1.5f, 0.75f)
+    private var speedIndex = 0
+    private var askedNotifPermission = false
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -64,23 +91,68 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            syncPlayerUi()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            syncPlayerUi()
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            syncPlayerUi()
+            attachVideoSurfaceIfNeeded()
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            syncLoopPill()
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (videoSize.width > 0 && videoSize.height > 0) {
+                lastVideoWidth = videoSize.width
+                lastVideoHeight = videoSize.height
+                fitVideoSurfaceAspect()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
         applyEdgeInsets()
+        setupBackNavigation()
+        setupLibraryList()
         setupSegmentIndicators()
-        setupListeners()
-        observeServiceState()
+        setupNavigationListeners()
+        setupGeneratorListeners()
+        setupPlayerListeners()
 
+        // Start unified generator with 1 clean video card ready to go
+        addVideoCard(animate = false)
+
+        observeDownloadState()
+        observeLibraryItems()
         handleIncomingIntent(intent)
         updateTotalDuration()
 
-        // Defer non-critical background prep until AFTER the first frame finishes drawing
+        // Defer non-critical background prep until AFTER the first frame finishes drawing (instant cold start)
         Looper.myQueue().addIdleHandler {
+            ensureMediaControllerConnected()
             lifecycleScope.launch(Dispatchers.IO) {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                try {
+                    LibraryRepository.loadFast(applicationContext)
+                    LibraryRepository.syncWithDeviceStorage(applicationContext)
+                } catch (_: Throwable) {
+                }
                 try {
                     MediaEngine.cleanupStaleWorkDirs(applicationContext)
                     MediaEngine.warmUpBinariesOnly(applicationContext)
@@ -91,6 +163,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        ensureMediaControllerConnected()
+        attachVideoSurfaceIfNeeded()
+        startProgressLoop()
+    }
+
+    override fun onStop() {
+        stopProgressLoop()
+        // Detach video surface cleanly when screen turns off / app goes to background —
+        // ExoPlayer inside KuranPlaybackService keeps playing audio uninterrupted!
+        mediaController?.clearVideoSurfaceView(binding.playerVideoSurface)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -98,38 +185,66 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        fetchJob?.cancel()
-        multiItems.forEach { it.dispose() }
-        binding.appModeIndicator.animate().cancel()
-        binding.modeIndicator.animate().cancel()
-        binding.formatIndicator.animate().cancel()
-        binding.rangePanel.animate().cancel()
-        binding.metaRow.animate().cancel()
-        binding.downloadBtn.animate().cancel()
+        stopProgressLoop()
+        videoItems.forEach { it.dispose() }
+        mediaController?.removeListener(playerListener)
+        mediaController?.clearVideoSurfaceView(binding.playerVideoSurface)
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+        mediaController = null
         super.onDestroy()
     }
 
     private fun applyEdgeInsets() {
-        ViewCompat.setOnApplyWindowInsetsListener(binding.rootScroll) { view, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
             view.setPadding(sys.left, sys.top, sys.right, sys.bottom)
             insets
         }
     }
 
-    private fun setupSegmentIndicators() {
-        binding.appModeSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
-            val innerW = (container.width - container.paddingLeft - container.paddingRight) / 2
-            if (innerW > 0 && binding.appModeIndicator.layoutParams.width != innerW) {
-                binding.appModeIndicator.layoutParams = binding.appModeIndicator.layoutParams.apply { width = innerW }
-                binding.appModeIndicator.translationX = if (appMode == "multi") innerW.toFloat() else 0f
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    isPlayerOverlayOpen -> closePlayerOverlay()
+                    activeTab != TAB_LIBRARY -> setMainTab(TAB_LIBRARY)
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
             }
-        }
-        binding.modeSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
+        })
+    }
+
+    private fun setupLibraryList() {
+        libraryAdapter = LibraryAdapter(
+            context = this,
+            onItemClick = { item, _ ->
+                playLibraryItem(item, openFullPlayer = true)
+            },
+            onIconClick = { item, _ ->
+                val activeUri = mediaController?.currentMediaItem?.mediaId
+                if (activeUri == item.uriString && mediaController != null) {
+                    togglePlayPause()
+                } else {
+                    playLibraryItem(item, openFullPlayer = item.isVideo)
+                }
+            },
+            onMoreClick = { item ->
+                showLibraryItemMenu(item)
+            }
+        )
+        binding.libraryList.adapter = libraryAdapter
+    }
+
+    private fun setupSegmentIndicators() {
+        binding.mainTabSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
             val innerW = (container.width - container.paddingLeft - container.paddingRight) / 2
-            if (innerW > 0 && binding.modeIndicator.layoutParams.width != innerW) {
-                binding.modeIndicator.layoutParams = binding.modeIndicator.layoutParams.apply { width = innerW }
-                binding.modeIndicator.translationX = if (mode == "range") innerW.toFloat() else 0f
+            if (innerW > 0 && binding.mainTabIndicator.layoutParams.width != innerW) {
+                binding.mainTabIndicator.layoutParams = binding.mainTabIndicator.layoutParams.apply { width = innerW }
+                binding.mainTabIndicator.translationX = if (activeTab == TAB_CREATE) innerW.toFloat() else 0f
             }
         }
         binding.formatSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
@@ -139,151 +254,568 @@ class MainActivity : ComponentActivity() {
                 binding.formatIndicator.translationX = if (format == "mp4") innerW.toFloat() else 0f
             }
         }
+        binding.playerVideoFrame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            fitVideoSurfaceAspect()
+        }
+    }
+
+    private fun setupNavigationListeners() {
+        binding.tabLibraryBtn.setOnClickListener { setMainTab(TAB_LIBRARY) }
+        binding.tabCreateBtn.setOnClickListener { setMainTab(TAB_CREATE) }
+        binding.emptyCreateBtn.setOnClickListener { setMainTab(TAB_CREATE) }
+        binding.libraryProgressBanner.setOnClickListener { setMainTab(TAB_CREATE) }
+    }
+
+    private fun setMainTab(tab: Int) {
+        if (activeTab == tab) return
+        activeTab = tab
+        val isCreate = tab == TAB_CREATE
+        animateSegmentPill(
+            indicator = binding.mainTabIndicator,
+            first = binding.tabLibraryBtn,
+            second = binding.tabCreateBtn,
+            secondSelected = isCreate
+        )
+        if (isCreate) {
+            binding.libraryPage.visibility = View.GONE
+            binding.libraryProgressBanner.visibility = View.GONE
+            showSmooth(binding.createPage)
+        } else {
+            binding.createPage.visibility = View.GONE
+            showSmooth(binding.libraryPage)
+            updateLibraryBannerFromState(DownloadForegroundService.state.value)
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        if (intent == null) return
+        if (intent.getBooleanExtra(KuranPlaybackService.EXTRA_OPEN_PLAYER, false)) {
+            intent.removeExtra(KuranPlaybackService.EXTRA_OPEN_PLAYER)
+            if (mediaController?.currentMediaItem != null) {
+                openPlayerOverlay()
+            } else {
+                ensureMediaControllerConnected()
+            }
+            return
+        }
+
+        if (intent.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
             val url = TimeUtils.extractYoutubeUrl(shared) ?: shared?.trim()
             if (!url.isNullOrBlank()) {
-                if (appMode == "multi") {
-                    val emptyTarget = multiItems.firstOrNull { it.getRawUrl().isBlank() }
-                        ?: if (multiItems.size < MAX_MULTI_VIDEOS) addMultiVideoCard() else multiItems.last()
-                    emptyTarget.setUrl(url)
-                } else {
-                    binding.urlInput.setText(url)
-                    binding.urlInput.setSelection(url.length)
-                    scheduleMetadataFetch(url)
-                }
+                setMainTab(TAB_CREATE)
+                val target = videoItems.firstOrNull { it.getRawUrl().isBlank() }
+                    ?: if (videoItems.size < MAX_VIDEOS) addVideoCard(animate = true) else videoItems.last()
+                target.setUrl(url)
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Media3 Playback Controller (Background & Screen-Off Ready)
+    // -------------------------------------------------------------------------
+
+    private fun ensureMediaControllerConnected() {
+        if (mediaController != null || controllerFuture != null) return
+        val token = SessionToken(this, ComponentName(this, KuranPlaybackService::class.java))
+        val future = MediaController.Builder(this, token).buildAsync()
+        controllerFuture = future
+        future.addListener(
+            {
+                try {
+                    val controller = future.get()
+                    mediaController = controller
+                    controller.addListener(playerListener)
+                    pendingPlayRequest?.let { (item, openFull) ->
+                        pendingPlayRequest = null
+                        startPlaybackOnController(controller, item, openFull)
+                    }
+                    syncPlayerUi()
+                    syncLoopPill()
+                    attachVideoSurfaceIfNeeded()
+                } catch (_: Throwable) {
+                    controllerFuture = null
+                }
+            },
+            ContextCompat.getMainExecutor(this)
+        )
+    }
+
+    private fun requestNotificationPermissionOnce() {
+        if (askedNotifPermission) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                askedNotifPermission = true
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun playLibraryItem(item: LibraryItem, openFullPlayer: Boolean) {
+        requestNotificationPermissionOnce()
+        val controller = mediaController
+        if (controller == null) {
+            pendingPlayRequest = item to openFullPlayer
+            ensureMediaControllerConnected()
+            return
+        }
+        startPlaybackOnController(controller, item, openFullPlayer)
+    }
+
+    private fun startPlaybackOnController(
+        controller: MediaController,
+        target: LibraryItem,
+        openFullPlayer: Boolean
+    ) {
+        // If already loaded, just resume or open player
+        if (controller.currentMediaItem?.mediaId == target.uriString) {
+            if (!controller.isPlaying) {
+                if (controller.playbackState == Player.STATE_ENDED) {
+                    controller.seekTo(0L)
+                }
+                controller.play()
+            }
+            if (openFullPlayer) openPlayerOverlay()
+            syncPlayerUi()
+            return
+        }
+
+        val queue = if (libraryItems.any { it.uriString == target.uriString }) {
+            libraryItems
+        } else {
+            listOf(target) + libraryItems
+        }
+
+        val mediaList = queue.map { buildMediaItem(it) }
+        val startIndex = queue.indexOfFirst { it.uriString == target.uriString }.coerceAtLeast(0)
+        val resumeMs = if (target.lastPositionMs > 3_000L) target.lastPositionMs else 0L
+
+        lastVideoWidth = 0
+        lastVideoHeight = 0
+        controller.setMediaItems(mediaList, startIndex, resumeMs)
+        controller.prepare()
+        controller.play()
+
+        if (openFullPlayer) {
+            openPlayerOverlay()
+        }
+        syncPlayerUi()
+        attachVideoSurfaceIfNeeded()
+    }
+
+    private fun buildMediaItem(item: LibraryItem): MediaItem {
+        val subtitle = buildString {
+            append(if (item.isVideo) "MP4 Video" else "MP3 Ses")
+            if (item.repeats > 1) append(" · ${item.repeats}x")
+        }
+        val metadata = MediaMetadata.Builder()
+            .setTitle(item.title)
+            .setArtist(getString(R.string.app_name))
+            .setSubtitle(subtitle)
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(item.uriString)
+            .setUri(Uri.parse(item.uriString))
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    private fun currentLibraryItem(): LibraryItem? {
+        val uri = mediaController?.currentMediaItem?.mediaId ?: return null
+        return libraryItems.firstOrNull { it.uriString == uri }
+    }
+
+    private fun togglePlayPause() {
+        val controller = mediaController ?: return
+        if (controller.isPlaying) {
+            controller.pause()
+        } else {
+            if (controller.playbackState == Player.STATE_ENDED) {
+                controller.seekTo(0L)
+            }
+            controller.play()
+        }
+    }
+
+    private fun stopAndDismissPlayer() {
+        val controller = mediaController ?: return
+        val activeUri = controller.currentMediaItem?.mediaId
+        val pos = controller.currentPosition
+        if (!activeUri.isNullOrBlank() && pos > 0L) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                LibraryRepository.updateLastPosition(applicationContext, activeUri, pos)
+            }
+        }
+        controller.clearVideoSurfaceView(binding.playerVideoSurface)
+        controller.stop()
+        controller.clearMediaItems()
+        if (isPlayerOverlayOpen) closePlayerOverlay()
+        syncPlayerUi()
+    }
+
+    private fun openPlayerOverlay() {
+        if (isPlayerOverlayOpen) return
+        isPlayerOverlayOpen = true
+        binding.playerOverlay.animate().cancel()
+        binding.playerOverlay.alpha = 0f
+        binding.playerOverlay.translationY = 28f * resources.displayMetrics.density
+        binding.playerOverlay.visibility = View.VISIBLE
+        binding.playerOverlay.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(170L)
+            .setInterpolator(easeOut)
+            .start()
+        syncPlayerUi()
+        attachVideoSurfaceIfNeeded()
+    }
+
+    private fun closePlayerOverlay() {
+        if (!isPlayerOverlayOpen) return
+        isPlayerOverlayOpen = false
+        mediaController?.clearVideoSurfaceView(binding.playerVideoSurface)
+        binding.playerOverlay.animate().cancel()
+        binding.playerOverlay.animate()
+            .alpha(0f)
+            .translationY(24f * resources.displayMetrics.density)
+            .setDuration(130L)
+            .setInterpolator(easeOut)
+            .withEndAction {
+                binding.playerOverlay.visibility = View.GONE
+                binding.playerOverlay.alpha = 1f
+                binding.playerOverlay.translationY = 0f
+            }
+            .start()
+    }
+
+    private fun attachVideoSurfaceIfNeeded() {
+        val controller = mediaController ?: return
+        val item = currentLibraryItem()
+        if (isPlayerOverlayOpen && item?.isVideo == true) {
+            binding.playerAudioArtWrap.visibility = View.GONE
+            binding.playerVideoWrap.visibility = View.VISIBLE
+            controller.setVideoSurfaceView(binding.playerVideoSurface)
+            fitVideoSurfaceAspect()
+        } else {
+            controller.clearVideoSurfaceView(binding.playerVideoSurface)
+            binding.playerVideoWrap.visibility = View.GONE
+            binding.playerAudioArtWrap.visibility = View.VISIBLE
+        }
+    }
+
+    private fun fitVideoSurfaceAspect() {
+        val containerW = binding.playerVideoFrame.width
+        val containerH = binding.playerVideoFrame.height
+        if (containerW <= 0 || containerH <= 0) return
+
+        val vw = if (lastVideoWidth > 0) lastVideoWidth else 16
+        val vh = if (lastVideoHeight > 0) lastVideoHeight else 9
+        val scale = min(containerW.toFloat() / vw.toFloat(), containerH.toFloat() / vh.toFloat())
+        val targetW = (vw * scale).toInt().coerceAtLeast(1)
+        val targetH = (vh * scale).toInt().coerceAtLeast(1)
+
+        val lp = binding.playerVideoSurface.layoutParams
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = targetW
+            lp.height = targetH
+            binding.playerVideoSurface.layoutParams = lp
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun setupListeners() {
-        binding.tabSingleBtn.setOnClickListener { setAppMode("single") }
-        binding.tabMultiBtn.setOnClickListener { setAppMode("multi") }
+    private fun setupPlayerListeners() {
+        binding.miniPlayerCard.setOnClickListener { openPlayerOverlay() }
+        binding.miniPlayPauseBtn.setOnClickListener { togglePlayPause() }
+        binding.miniCloseBtn.setOnClickListener { stopAndDismissPlayer() }
 
+        binding.playerCollapseBtn.setOnClickListener { closePlayerOverlay() }
+        binding.playerMoreBtn.setOnClickListener {
+            currentLibraryItem()?.let { showLibraryItemMenu(it) }
+        }
+
+        binding.playerPlayPauseBtn.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN ->
+                    v.animate().scaleX(0.93f).scaleY(0.93f).setDuration(70L).setInterpolator(easeOut).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(100L).setInterpolator(easeOut).start()
+            }
+            false
+        }
+        binding.playerPlayPauseBtn.setOnClickListener { togglePlayPause() }
+
+        binding.playerPrevBtn.setOnClickListener {
+            val c = mediaController ?: return@setOnClickListener
+            if (c.currentPosition > 4_000L) {
+                c.seekTo(0L)
+            } else if (c.hasPreviousMediaItem()) {
+                c.seekToPreviousMediaItem()
+            } else {
+                c.seekTo(0L)
+            }
+        }
+        binding.playerNextBtn.setOnClickListener {
+            val c = mediaController ?: return@setOnClickListener
+            if (c.hasNextMediaItem()) {
+                c.seekToNextMediaItem()
+            }
+        }
+        binding.playerBack15Btn.setOnClickListener { mediaController?.seekBack() }
+        binding.playerFwd15Btn.setOnClickListener { mediaController?.seekForward() }
+
+        binding.playerLoopBtn.setOnClickListener {
+            val c = mediaController ?: return@setOnClickListener
+            c.repeatMode = if (c.repeatMode == Player.REPEAT_MODE_ONE) {
+                Player.REPEAT_MODE_OFF
+            } else {
+                Player.REPEAT_MODE_ONE
+            }
+            syncLoopPill()
+        }
+
+        binding.playerSpeedBtn.setOnClickListener {
+            val c = mediaController ?: return@setOnClickListener
+            speedIndex = (speedIndex + 1) % speeds.size
+            val spd = speeds[speedIndex]
+            c.playbackParameters = PlaybackParameters(spd)
+            val label = when (spd) {
+                1.0f -> "1x"
+                1.25f -> "1,25x"
+                1.5f -> "1,5x"
+                else -> "0,75x"
+            }
+            binding.playerSpeedBtn.text = label
+            binding.playerSpeedBtn.setBackgroundResource(
+                if (spd != 1.0f) R.drawable.bg_pill_active else R.drawable.bg_pill
+            )
+            binding.playerSpeedBtn.setTextColor(
+                ContextCompat.getColor(this, if (spd != 1.0f) R.color.rose_primary else R.color.ink_secondary)
+            )
+        }
+
+        binding.playerShareBtn.setOnClickListener {
+            currentLibraryItem()?.let { shareLibraryItem(it) }
+        }
+
+        binding.playerSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isUserSeeking = true
+            }
+
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val dur = mediaController?.duration ?: return
+                if (dur > 0L) {
+                    val targetMs = (dur * progress) / 1000L
+                    binding.playerElapsedText.text = TimeUtils.formatClock(targetMs / 1000L)
+                }
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                val c = mediaController
+                val dur = c?.duration ?: 0L
+                val prog = seekBar?.progress ?: 0
+                if (c != null && dur > 0L) {
+                    c.seekTo((dur * prog) / 1000L)
+                }
+                isUserSeeking = false
+            }
+        })
+    }
+
+    private fun syncLoopPill() {
+        val isLoopOne = mediaController?.repeatMode == Player.REPEAT_MODE_ONE
+        binding.playerLoopBtn.text = getString(
+            if (isLoopOne) R.string.player_loop_on else R.string.player_loop_off
+        )
+        binding.playerLoopBtn.setBackgroundResource(
+            if (isLoopOne) R.drawable.bg_pill_active else R.drawable.bg_pill
+        )
+        binding.playerLoopBtn.setTextColor(
+            ContextCompat.getColor(this, if (isLoopOne) R.color.rose_primary else R.color.ink_secondary)
+        )
+    }
+
+    private fun syncPlayerUi() {
+        val controller = mediaController
+        val activeMedia = controller?.currentMediaItem
+        val hasMedia = activeMedia != null && controller.playbackState != Player.STATE_IDLE
+        val isPlaying = controller?.isPlaying == true
+
+        libraryAdapter.updatePlaybackState(if (hasMedia) activeMedia?.mediaId else null, isPlaying)
+
+        if (!hasMedia) {
+            binding.miniPlayerCard.visibility = View.GONE
+            if (isPlayerOverlayOpen) closePlayerOverlay()
+            return
+        }
+
+        val item = currentLibraryItem()
+        val title = item?.title
+            ?: activeMedia?.mediaMetadata?.title?.toString()
+            ?: "Kuran kaydı"
+        val isVideo = item?.isVideo == true
+
+        // Mini-player update
+        if (binding.miniPlayerCard.visibility != View.VISIBLE) {
+            showSmooth(binding.miniPlayerCard)
+        }
+        binding.miniTitle.text = title
+        binding.miniIconWrap.setBackgroundResource(if (isVideo) R.drawable.bg_circle_sage else R.drawable.bg_circle_blush)
+        binding.miniIcon.setImageResource(if (isVideo) R.drawable.ic_video else R.drawable.ic_audio)
+        binding.miniPlayPauseIcon.setImageResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+
+        // Full player update
+        binding.playerTitle.text = title
+        binding.playerPlayPauseIcon.setImageResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+        if (isVideo) {
+            binding.playerFormatBadge.text = "MP4"
+            binding.playerFormatBadge.setBackgroundResource(R.drawable.bg_badge_mp4)
+            binding.playerFormatBadge.setTextColor(ContextCompat.getColor(this, R.color.sage))
+        } else {
+            binding.playerFormatBadge.text = "MP3"
+            binding.playerFormatBadge.setBackgroundResource(R.drawable.bg_badge_mp3)
+            binding.playerFormatBadge.setTextColor(ContextCompat.getColor(this, R.color.rose_primary))
+        }
+
+        val metaParts = mutableListOf<String>()
+        if (item != null) {
+            if (item.repeats > 1) metaParts.add("${item.repeats} tekrar")
+            if (item.sizeBytes > 0L) metaParts.add(TimeUtils.formatSize(item.sizeBytes))
+        }
+        binding.playerMeta.text = metaParts.joinToString(" · ")
+        binding.playerMeta.visibility = if (metaParts.isEmpty()) View.GONE else View.VISIBLE
+
+        updateProgressViews()
+    }
+
+    private fun startProgressLoop() {
+        if (progressLoopJob?.isActive == true) return
+        progressLoopJob = lifecycleScope.launch {
+            while (isActive) {
+                updateProgressViews()
+                delay(500L)
+            }
+        }
+    }
+
+    private fun stopProgressLoop() {
+        progressLoopJob?.cancel()
+        progressLoopJob = null
+    }
+
+    private fun updateProgressViews() {
+        val c = mediaController ?: return
+        if (c.currentMediaItem == null || c.playbackState == Player.STATE_IDLE) return
+        val dur = c.duration.coerceAtLeast(0L)
+        val pos = c.currentPosition.coerceAtLeast(0L)
+        val frac = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
+
+        binding.miniProgressBar.progress = frac
+        val elapsedStr = TimeUtils.formatClock(pos / 1000L)
+        val totalStr = if (dur > 0L) TimeUtils.formatClock(dur / 1000L) else "—"
+        val bgTag = if (c.isPlaying) " · Arka planda çalar" else " · Duraklatıldı"
+        binding.miniSubtitle.text = "$elapsedStr / $totalStr$bgTag"
+
+        if (isPlayerOverlayOpen && !isUserSeeking) {
+            binding.playerSeekBar.progress = frac
+            binding.playerElapsedText.text = elapsedStr
+            binding.playerTotalText.text = totalStr
+        }
+    }
+
+    private fun showLibraryItemMenu(item: LibraryItem) {
+        val options = arrayOf("Oynat", "Paylaş", "Sil")
+        AlertDialog.Builder(this)
+            .setTitle(item.title)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> playLibraryItem(item, openFullPlayer = true)
+                    1 -> shareLibraryItem(item)
+                    2 -> confirmDeleteItem(item)
+                }
+            }
+            .show()
+    }
+
+    private fun confirmDeleteItem(item: LibraryItem) {
+        AlertDialog.Builder(this)
+            .setTitle("Kayıt silinsin mi?")
+            .setMessage("\"${item.title}\" telefondan ve kütüphaneden silinecek.")
+            .setPositiveButton("Sil") { _, _ ->
+                if (mediaController?.currentMediaItem?.mediaId == item.uriString) {
+                    stopAndDismissPlayer()
+                }
+                lifecycleScope.launch(Dispatchers.IO) {
+                    LibraryRepository.deleteItem(applicationContext, item)
+                }
+            }
+            .setNegativeButton("Vazgeç", null)
+            .show()
+    }
+
+    private fun shareLibraryItem(item: LibraryItem) {
+        try {
+            val uri = Uri.parse(item.uriString)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = item.mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, "Paylaş"))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Dosya paylaşılamadı.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun observeLibraryItems() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                LibraryRepository.items.collect { list ->
+                    libraryItems = list
+                    libraryAdapter.submitList(list)
+                    val empty = list.isEmpty()
+                    binding.libraryEmptyState.visibility = if (empty) View.VISIBLE else View.GONE
+                    binding.libraryList.visibility = if (empty) View.GONE else View.VISIBLE
+                    syncPlayerUi()
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Generator ("Yenisini üret"): 1..10 Video Cards + Drag-to-Reorder
+    // -------------------------------------------------------------------------
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupGeneratorListeners() {
         binding.addVideoBtn.setOnClickListener {
-            if (multiItems.size >= MAX_MULTI_VIDEOS) {
-                Toast.makeText(this, "En fazla $MAX_MULTI_VIDEOS video eklenebilir", Toast.LENGTH_SHORT).show()
+            if (videoItems.size >= MAX_VIDEOS) {
+                Toast.makeText(this, "En fazla $MAX_VIDEOS video eklenebilir", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             DownloadForegroundService.clearTerminalState()
-            addMultiVideoCard(animate = true)
+            addVideoCard(animate = true)
             updateTotalDuration()
         }
-
-        binding.pasteBtn.setOnClickListener {
-            val clip = readClipboardUrl() ?: return@setOnClickListener
-            binding.urlInput.setText(clip)
-            binding.urlInput.setSelection(clip.length)
-            DownloadForegroundService.clearTerminalState()
-            scheduleMetadataFetch(clip)
-        }
-
-        binding.urlInput.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                DownloadForegroundService.clearTerminalState()
-                val extracted = TimeUtils.extractYoutubeUrl(s?.toString().orEmpty())
-                if (extracted != null) {
-                    scheduleMetadataFetch(extracted)
-                } else {
-                    fetchJob?.cancel()
-                    lastFetchedUrl = null
-                    videoTitle = null
-                    videoDurationSec = null
-                    hideSmooth(binding.metaRow)
-                    binding.rangeSlider.visibility = View.GONE
-                    updateTotalDuration()
-                }
-            }
-        })
-
-        binding.modeFullBtn.setOnClickListener { setMode("full") }
-        binding.modeRangeBtn.setOnClickListener { setMode("range") }
 
         binding.formatMp3Btn.setOnClickListener { setFormat("mp3") }
         binding.formatMp4Btn.setOnClickListener { setFormat("mp4") }
 
-        binding.startInput.addTextChangedListener(simpleWatcher {
-            if (suppressRangeCallbacks) return@simpleWatcher
-            DownloadForegroundService.clearTerminalState()
-            val start = TimeUtils.parseClock(binding.startInput.text?.toString())
-            val dur = videoDurationSec
-            if (start != null && dur != null && dur > 1L) {
-                val maxStart = (dur - 1L).coerceAtLeast(0L)
-                val clampedStart = start.coerceIn(0L, maxStart)
-                if (start > maxStart) {
-                    suppressRangeCallbacks = true
-                    val formatted = TimeUtils.formatClock(clampedStart)
-                    binding.startInput.setText(formatted)
-                    binding.startInput.setSelection(formatted.length)
-                    suppressRangeCallbacks = false
-                }
-                val currentEnd = binding.rangeSlider.getEndSec().coerceIn(clampedStart + 1L, dur)
-                suppressRangeCallbacks = true
-                binding.rangeSlider.setRange(clampedStart, currentEnd)
-                val parsedEnd = TimeUtils.parseClock(binding.endInput.text?.toString())
-                if (parsedEnd != null && parsedEnd <= clampedStart) {
-                    binding.endInput.setText(TimeUtils.formatClock(currentEnd))
-                }
-                suppressRangeCallbacks = false
-            }
-            updateTotalDuration()
-        })
-
-        binding.endInput.addTextChangedListener(simpleWatcher {
-            if (suppressRangeCallbacks) return@simpleWatcher
-            DownloadForegroundService.clearTerminalState()
-            val end = TimeUtils.parseClock(binding.endInput.text?.toString())
-            val dur = videoDurationSec
-            if (end != null && dur != null && dur > 1L) {
-                val clampedEnd = end.coerceIn(1L, dur)
-                if (end > dur) {
-                    suppressRangeCallbacks = true
-                    val formatted = TimeUtils.formatClock(clampedEnd)
-                    binding.endInput.setText(formatted)
-                    binding.endInput.setSelection(formatted.length)
-                    suppressRangeCallbacks = false
-                }
-                val currentStart = binding.rangeSlider.getStartSec().coerceAtMost((clampedEnd - 1L).coerceAtLeast(0L))
-                suppressRangeCallbacks = true
-                binding.rangeSlider.setRange(currentStart, clampedEnd)
-                suppressRangeCallbacks = false
-            }
-            updateTotalDuration()
-        })
-
-        val normalizeRangeOnBlur = View.OnFocusChangeListener { _, hasFocus ->
-            if (!hasFocus) normalizeRangeInputs()
-        }
-        binding.startInput.onFocusChangeListener = normalizeRangeOnBlur
-        binding.endInput.onFocusChangeListener = normalizeRangeOnBlur
-
-        binding.rangeSlider.onRangeChanged = { s, e, fromUser ->
-            if (fromUser && !suppressRangeCallbacks) {
-                DownloadForegroundService.clearTerminalState()
-                suppressRangeCallbacks = true
-                binding.startInput.setText(TimeUtils.formatClock(s))
-                binding.endInput.setText(TimeUtils.formatClock(e))
-                suppressRangeCallbacks = false
-                updateTotalDuration()
-            }
-        }
-
         binding.repeatInput.addTextChangedListener(simpleWatcher {
-            if (suppressRangeCallbacks) return@simpleWatcher
+            if (suppressRepeatCallbacks) return@simpleWatcher
             DownloadForegroundService.clearTerminalState()
             val raw = binding.repeatInput.text?.toString()?.trim().orEmpty()
             val num = raw.toIntOrNull()
             if (num != null && num > 500) {
-                suppressRangeCallbacks = true
+                suppressRepeatCallbacks = true
                 binding.repeatInput.setText("500")
                 binding.repeatInput.setSelection(3)
-                suppressRangeCallbacks = false
+                suppressRepeatCallbacks = false
             }
             updateStepperButtonsState()
             updateTotalDuration()
@@ -303,92 +835,186 @@ class MainActivity : ComponentActivity() {
         binding.downloadBtn.setOnTouchListener { v, ev ->
             if (!v.isEnabled) return@setOnTouchListener false
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
+                MotionEvent.ACTION_DOWN ->
                     v.animate().scaleX(0.982f).scaleY(0.982f).setDuration(75L).setInterpolator(easeOut).start()
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
                     v.animate().scaleX(1f).scaleY(1f).setDuration(110L).setInterpolator(easeOut).start()
-                }
             }
             false
         }
 
         binding.downloadBtn.setOnClickListener {
             if (DownloadForegroundService.state.value is JobState.Running) return@setOnClickListener
-            if (appMode == "single") {
-                normalizeRangeInputs()
-            } else {
-                multiItems.forEach { it.normalizeRange() }
-            }
+            videoItems.forEach { it.normalizeRange() }
             validateAndLaunchDownload()
         }
     }
 
-    private fun setAppMode(newAppMode: String) {
-        if (appMode == newAppMode) return
-        DownloadForegroundService.clearTerminalState()
-        appMode = newAppMode
-        val isMulti = newAppMode == "multi"
-        animateSegmentPill(
-            indicator = binding.appModeIndicator,
-            first = binding.tabSingleBtn,
-            second = binding.tabMultiBtn,
-            secondSelected = isMulti
-        )
-
-        if (isMulti) {
-            if (multiItems.isEmpty()) {
-                val first = addMultiVideoCard(animate = false)
-                addMultiVideoCard(animate = false)
-                val existingSingleUrl = binding.urlInput.text?.toString()?.trim().orEmpty()
-                if (existingSingleUrl.isNotEmpty()) {
-                    first.setUrl(existingSingleUrl)
-                }
-            }
-            binding.singleVideoSection.visibility = View.GONE
-            showSmooth(binding.multiVideoSection)
-            binding.repeatLabel.text = getString(R.string.label_repeats_multi)
-            binding.formatLabel.text = getString(R.string.label_format_multi)
-        } else {
-            binding.multiVideoSection.visibility = View.GONE
-            showSmooth(binding.singleVideoSection)
-            binding.repeatLabel.text = getString(R.string.label_repeats)
-            binding.formatLabel.text = getString(R.string.label_format)
-        }
-        updateTotalDuration()
-    }
-
-    private fun addMultiVideoCard(animate: Boolean = false): MultiItemController {
+    private fun addVideoCard(animate: Boolean = false): VideoItemController {
         val itemBinding = ItemVideoSourceBinding.inflate(
             LayoutInflater.from(this),
-            binding.multiVideoContainer,
+            binding.videoListContainer,
             false
         )
-        val controller = MultiItemController(itemBinding)
-        multiItems.add(controller)
-        binding.multiVideoContainer.addView(itemBinding.root)
-        refreshMultiItemLabels()
+        val controller = VideoItemController(itemBinding)
+        videoItems.add(controller)
+        binding.videoListContainer.addView(itemBinding.root)
+        refreshVideoCardHeaders()
         if (animate) showSmooth(itemBinding.root)
         return controller
     }
 
-    private fun removeMultiVideoCard(controller: MultiItemController) {
-        if (multiItems.size <= 2) return
+    private fun removeVideoCard(controller: VideoItemController) {
+        if (videoItems.size <= 1) return
         DownloadForegroundService.clearTerminalState()
         controller.dispose()
-        multiItems.remove(controller)
-        binding.multiVideoContainer.removeView(controller.itemBinding.root)
-        refreshMultiItemLabels()
+        videoItems.remove(controller)
+        binding.videoListContainer.removeView(controller.itemBinding.root)
+        refreshVideoCardHeaders()
         updateTotalDuration()
     }
 
-    private fun refreshMultiItemLabels() {
-        val showRemove = multiItems.size > 2
-        multiItems.forEachIndexed { idx, ctrl ->
-            ctrl.itemBinding.itemLabel.text = "Video ${idx + 1}"
-            ctrl.itemBinding.itemRemoveBtn.visibility = if (showRemove) View.VISIBLE else View.GONE
+    private fun refreshVideoCardHeaders() {
+        val isMulti = videoItems.size > 1
+        videoItems.forEachIndexed { idx, ctrl ->
+            ctrl.itemBinding.itemLabel.text = if (isMulti) "Video ${idx + 1}" else "YouTube linki"
+            ctrl.itemBinding.itemDragHandle.visibility = if (isMulti) View.VISIBLE else View.GONE
+            ctrl.itemBinding.itemRemoveBtn.visibility = if (isMulti) View.VISIBLE else View.GONE
+            ctrl.itemBinding.itemModeFullBtn.text = getString(
+                if (isMulti) R.string.mode_full_short else R.string.mode_full
+            )
         }
-        binding.addVideoBtn.visibility = if (multiItems.size < MAX_MULTI_VIDEOS) View.VISIBLE else View.GONE
+        binding.addVideoBtn.visibility = if (videoItems.size < MAX_VIDEOS) View.VISIBLE else View.GONE
+        binding.repeatLabel.text = if (isMulti) getString(R.string.label_repeats_multi) else "Kaç tekrar"
+    }
+
+    /**
+     * Pure-framework silky drag-to-reorder on the unified LinearLayout container.
+     * Dragging initiates only from the ≡ handle so scrolling and text editing remain effortless.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDragReorder(controller: VideoItemController) {
+        val handle = controller.itemBinding.itemDragHandle
+        val card = controller.itemBinding.root
+        val container = binding.videoListContainer
+        val density = resources.displayMetrics.density
+        val liftElevation = 10f * density
+        val edgeZonePx = 64f * density
+
+        var dragging = false
+        var startRawY = 0f
+
+        handle.setOnTouchListener { v, ev ->
+            if (videoItems.size <= 1) return@setOnTouchListener false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragging = true
+                    startRawY = ev.rawY
+                    binding.createPage.requestDisallowInterceptTouchEvent(true)
+                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    card.setBackgroundResource(R.drawable.bg_drag_card_active)
+                    card.elevation = liftElevation
+                    card.translationZ = liftElevation
+                    card.animate().scaleX(1.018f).scaleY(1.018f).setDuration(100L).setInterpolator(easeOut).start()
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging) return@setOnTouchListener false
+                    val dy = ev.rawY - startRawY
+                    card.translationY = dy
+
+                    val currentIndex = videoItems.indexOf(controller)
+                    if (currentIndex >= 0) {
+                        val draggedCenter = card.top + card.translationY + card.height * 0.5f
+
+                        // Check swap upward
+                        if (currentIndex > 0) {
+                            val prevView = container.getChildAt(currentIndex - 1)
+                            val prevCenter = prevView.top + prevView.height * 0.5f
+                            if (draggedCenter < prevCenter) {
+                                val stepPx = prevView.height + getBottomMargin(prevView)
+                                swapCards(currentIndex, currentIndex - 1, displacedOffset = -stepPx.toFloat())
+                                startRawY -= stepPx
+                                card.translationY = ev.rawY - startRawY
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                        }
+
+                        // Check swap downward
+                        val idxAfterUp = videoItems.indexOf(controller)
+                        if (idxAfterUp in 0 until videoItems.lastIndex) {
+                            val nextView = container.getChildAt(idxAfterUp + 1)
+                            val nextCenter = nextView.top + nextView.height * 0.5f
+                            if (draggedCenter > nextCenter) {
+                                val stepPx = nextView.height + getBottomMargin(nextView)
+                                swapCards(idxAfterUp, idxAfterUp + 1, displacedOffset = stepPx.toFloat())
+                                startRawY += stepPx
+                                card.translationY = ev.rawY - startRawY
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                        }
+                    }
+
+                    // Gentle auto-scroll near ScrollView edges
+                    val scrollLoc = IntArray(2)
+                    binding.createPage.getLocationOnScreen(scrollLoc)
+                    val relY = ev.rawY - scrollLoc[1]
+                    if (relY < edgeZonePx) {
+                        binding.createPage.smoothScrollBy(0, (-12f * density).toInt())
+                    } else if (relY > binding.createPage.height - edgeZonePx) {
+                        binding.createPage.smoothScrollBy(0, (12f * density).toInt())
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!dragging) return@setOnTouchListener false
+                    dragging = false
+                    binding.createPage.requestDisallowInterceptTouchEvent(false)
+                    card.animate()
+                        .translationY(0f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(140L)
+                        .setInterpolator(easeOut)
+                        .withEndAction {
+                            card.setBackgroundResource(R.drawable.bg_multi_item)
+                            card.elevation = 0f
+                            card.translationZ = 0f
+                        }
+                        .start()
+                    DownloadForegroundService.clearTerminalState()
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun swapCards(fromIndex: Int, toIndex: Int, displacedOffset: Float) {
+        val container = binding.videoListContainer
+        val movedCtrl = videoItems.removeAt(fromIndex)
+        videoItems.add(toIndex, movedCtrl)
+
+        val displacedView = container.getChildAt(toIndex)
+        val movedView = container.getChildAt(fromIndex)
+        container.removeViewAt(fromIndex)
+        container.addView(movedView, toIndex)
+
+        displacedView.translationY = displacedOffset
+        displacedView.animate()
+            .translationY(0f)
+            .setDuration(140L)
+            .setInterpolator(easeOut)
+            .start()
+
+        refreshVideoCardHeaders()
+    }
+
+    private fun getBottomMargin(view: View): Int {
+        return (view.layoutParams as? ViewGroup.MarginLayoutParams)?.bottomMargin ?: 0
     }
 
     private fun readClipboardUrl(): String? {
@@ -434,18 +1060,16 @@ class MainActivity : ComponentActivity() {
     private fun adjustRepeat(delta: Int) {
         val current = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1
         val next = (current + delta).coerceIn(1, 500)
-        if (next != current) {
-            setRepeatValue(next)
-        }
+        if (next != current) setRepeatValue(next)
     }
 
     private fun setRepeatValue(value: Int) {
         val clamped = value.coerceIn(1, 500)
-        suppressRangeCallbacks = true
+        suppressRepeatCallbacks = true
         val str = clamped.toString()
         binding.repeatInput.setText(str)
         binding.repeatInput.setSelection(str.length)
-        suppressRangeCallbacks = false
+        suppressRepeatCallbacks = false
         DownloadForegroundService.clearTerminalState()
         updateStepperButtonsState()
         updateTotalDuration()
@@ -461,18 +1085,261 @@ class MainActivity : ComponentActivity() {
         binding.repeatPlusBtn.alpha = if (canInc) 1f else 0.32f
     }
 
-    private fun normalizeRangeInputs() {
-        val dur = videoDurationSec ?: return
-        if (dur <= 1L) return
-        val s = TimeUtils.parseClock(binding.startInput.text?.toString())
-        val e = TimeUtils.parseClock(binding.endInput.text?.toString())
-        val (clampedS, clampedE) = TimeUtils.clampRange(s, e, dur)
-        suppressRangeCallbacks = true
-        binding.startInput.setText(TimeUtils.formatClock(clampedS))
-        binding.endInput.setText(TimeUtils.formatClock(clampedE))
-        binding.rangeSlider.setRange(clampedS, clampedE)
-        suppressRangeCallbacks = false
-        updateTotalDuration()
+    private fun setFormat(newFormat: String) {
+        if (format == newFormat) return
+        DownloadForegroundService.clearTerminalState()
+        format = newFormat
+        animateSegmentPill(
+            indicator = binding.formatIndicator,
+            first = binding.formatMp3Btn,
+            second = binding.formatMp4Btn,
+            secondSelected = newFormat == "mp4"
+        )
+    }
+
+    private fun animateSegmentPill(
+        indicator: View,
+        first: TextView,
+        second: TextView,
+        secondSelected: Boolean
+    ) {
+        val targetX = if (secondSelected) indicator.width.toFloat() else 0f
+        indicator.animate().cancel()
+        indicator.animate()
+            .translationX(targetX)
+            .setDuration(140L)
+            .setInterpolator(easeOut)
+            .start()
+
+        val activeColor = ContextCompat.getColor(this, R.color.rose_primary)
+        val secondary = ContextCompat.getColor(this, R.color.ink_secondary)
+        if (!secondSelected) {
+            first.setTextColor(activeColor)
+            first.setTypeface(null, Typeface.BOLD)
+            second.setTextColor(secondary)
+            second.setTypeface(null, Typeface.NORMAL)
+        } else {
+            second.setTextColor(activeColor)
+            second.setTypeface(null, Typeface.BOLD)
+            first.setTextColor(secondary)
+            first.setTypeface(null, Typeface.NORMAL)
+        }
+    }
+
+    private fun getOnePassSeconds(): Long? {
+        var sum = 0L
+        var anyValid = false
+        for (item in videoItems) {
+            val sec = item.getClipSeconds()
+            if (sec != null && sec > 0L) {
+                sum += sec
+                anyValid = true
+            }
+        }
+        return if (anyValid && sum > 0L) sum else null
+    }
+
+    private fun updateTotalDuration() {
+        val onePass = getOnePassSeconds()
+        val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
+        val formatted = if (onePass != null && repeats != null && repeats >= 1) {
+            TimeUtils.formatTotalDuration(onePass * repeats)
+        } else {
+            null
+        }
+        if (formatted == null) {
+            binding.totalDurationText.text = getString(R.string.dash)
+            binding.totalDurationText.setTextColor(ContextCompat.getColor(this, R.color.ink_muted))
+        } else {
+            binding.totalDurationText.text = formatted
+            binding.totalDurationText.setTextColor(ContextCompat.getColor(this, R.color.ink))
+        }
+    }
+
+    private fun collectValidatedSources(): List<VideoSourceSpec>? {
+        val isMulti = videoItems.size > 1
+        val specs = mutableListOf<VideoSourceSpec>()
+        for ((idx, item) in videoItems.withIndex()) {
+            val prefix = if (isMulti) "Video ${idx + 1} için " else ""
+            val url = TimeUtils.extractYoutubeUrl(item.getRawUrl())
+            if (url == null) {
+                showError("${prefix}geçerli bir YouTube video linki yapıştır.")
+                item.itemBinding.itemUrlInput.requestFocus()
+                return null
+            }
+            val isRange = item.itemMode == "range"
+            var startSec = 0L
+            var endSec = 0L
+            if (isRange) {
+                val s = TimeUtils.parseClock(item.itemBinding.itemStartInput.text?.toString())
+                val e = TimeUtils.parseClock(item.itemBinding.itemEndInput.text?.toString())
+                if (s == null || e == null) {
+                    showError("${prefix}dakika aralığını 00:00 biçiminde gir.")
+                    return null
+                }
+                if (e <= s) {
+                    showError("${prefix}bitiş süresi başlangıçtan büyük olmalıdır.")
+                    return null
+                }
+                val dur = item.durationSec
+                if (dur != null && e > dur) {
+                    showError("${prefix}bitiş süresi video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
+                    return null
+                }
+                startSec = s
+                endSec = e
+            }
+            specs.add(
+                VideoSourceSpec(
+                    url = url,
+                    isRange = isRange,
+                    startSec = startSec,
+                    endSec = endSec,
+                    knownTitle = item.title,
+                    knownDurationSec = item.durationSec
+                )
+            )
+        }
+        return specs
+    }
+
+    private fun validateAndLaunchDownload() {
+        val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
+        if (repeats == null || repeats !in 1..500) {
+            showError("Tekrar sayısı 1 ile 500 arasında olmalıdır.")
+            binding.repeatInput.requestFocus()
+            return
+        }
+        if (collectValidatedSources() == null) return
+
+        requestNotificationPermissionOnce()
+
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                return
+            }
+        }
+        startDownloadPipeline()
+    }
+
+    private fun startDownloadPipeline() {
+        val sources = collectValidatedSources() ?: return
+        val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1
+
+        val serviceIntent = Intent(this, DownloadForegroundService::class.java).apply {
+            action = DownloadForegroundService.ACTION_START
+            putExtra(DownloadForegroundService.EXTRA_URLS, sources.map { it.url }.toTypedArray())
+            putExtra(DownloadForegroundService.EXTRA_IS_RANGES, sources.map { it.isRange }.toBooleanArray())
+            putExtra(DownloadForegroundService.EXTRA_STARTS, sources.map { it.startSec }.toLongArray())
+            putExtra(DownloadForegroundService.EXTRA_ENDS, sources.map { it.endSec }.toLongArray())
+            putExtra(DownloadForegroundService.EXTRA_TITLES, sources.map { it.knownTitle ?: "" }.toTypedArray())
+            putExtra(DownloadForegroundService.EXTRA_DURATIONS, sources.map { it.knownDurationSec ?: -1L }.toLongArray())
+            putExtra(DownloadForegroundService.EXTRA_REPEATS, repeats)
+            putExtra(DownloadForegroundService.EXTRA_FORMAT, format)
+        }
+        ContextCompat.startForegroundService(this, serviceIntent)
+    }
+
+    private fun observeDownloadState() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                DownloadForegroundService.state.collect { st ->
+                    renderDownloadState(st)
+                    updateLibraryBannerFromState(st)
+                }
+            }
+        }
+    }
+
+    private fun updateLibraryBannerFromState(st: JobState) {
+        if (activeTab == TAB_LIBRARY && st is JobState.Running) {
+            binding.libraryProgressText.text = st.statusText
+            binding.libraryProgressBanner.visibility = View.VISIBLE
+        } else {
+            binding.libraryProgressBanner.visibility = View.GONE
+        }
+    }
+
+    private fun renderDownloadState(st: JobState) {
+        when (st) {
+            is JobState.Idle -> {
+                binding.downloadBtn.isEnabled = true
+                binding.downloadBtn.alpha = 1f
+                binding.downloadBtn.setBackgroundResource(R.drawable.bg_primary_btn)
+                binding.downloadSpinner.visibility = View.GONE
+                binding.downloadLabel.text = getString(R.string.btn_download)
+                binding.statusRow.visibility = View.GONE
+            }
+
+            is JobState.Running -> {
+                binding.downloadBtn.isEnabled = false
+                binding.downloadBtn.alpha = 0.82f
+                binding.downloadBtn.setBackgroundResource(R.drawable.bg_primary_btn)
+                binding.downloadSpinner.visibility = View.VISIBLE
+                binding.downloadLabel.text = st.statusText
+
+                binding.statusRow.visibility = View.VISIBLE
+                binding.statusText.visibility = View.GONE
+                binding.statusActionBtn.visibility = View.VISIBLE
+                binding.statusActionBtn.text = getString(R.string.btn_cancel)
+                binding.statusActionBtn.paintFlags = binding.statusActionBtn.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
+                binding.statusActionBtn.setTextColor(ContextCompat.getColor(this, R.color.ink_secondary))
+                binding.statusActionBtn.setOnClickListener {
+                    val cancelIntent = Intent(this, DownloadForegroundService::class.java).apply {
+                        action = DownloadForegroundService.ACTION_CANCEL
+                    }
+                    startService(cancelIntent)
+                }
+            }
+
+            is JobState.Success -> {
+                binding.downloadBtn.isEnabled = true
+                binding.downloadBtn.alpha = 1f
+                binding.downloadBtn.setBackgroundResource(R.drawable.bg_success_btn)
+                binding.downloadSpinner.visibility = View.GONE
+                binding.downloadLabel.text = getString(R.string.btn_downloaded)
+
+                binding.statusRow.visibility = View.VISIBLE
+                binding.statusText.visibility = View.VISIBLE
+                binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.ink_secondary))
+                binding.statusText.text = "Kütüphanem'e kaydedildi (${TimeUtils.formatSize(st.sizeBytes)})"
+
+                binding.statusActionBtn.visibility = View.VISIBLE
+                binding.statusActionBtn.text = getString(R.string.library_listen_btn)
+                binding.statusActionBtn.setTextColor(ContextCompat.getColor(this, R.color.rose_primary))
+                binding.statusActionBtn.paintFlags = binding.statusActionBtn.paintFlags or Paint.UNDERLINE_TEXT_FLAG
+                binding.statusActionBtn.setOnClickListener {
+                    setMainTab(TAB_LIBRARY)
+                    val target = st.libraryItem
+                        ?: libraryItems.firstOrNull { it.uriString == st.uri.toString() }
+                    if (target != null) {
+                        playLibraryItem(target, openFullPlayer = true)
+                    }
+                }
+            }
+
+            is JobState.Error -> {
+                binding.downloadBtn.isEnabled = true
+                binding.downloadBtn.alpha = 1f
+                binding.downloadBtn.setBackgroundResource(R.drawable.bg_primary_btn)
+                binding.downloadSpinner.visibility = View.GONE
+                binding.downloadLabel.text = getString(R.string.btn_download)
+                showError(st.message)
+            }
+        }
+    }
+
+    private fun showError(msg: String) {
+        binding.statusRow.visibility = View.VISIBLE
+        binding.statusText.visibility = View.VISIBLE
+        binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.danger))
+        binding.statusText.text = msg
+        binding.statusActionBtn.visibility = View.GONE
     }
 
     private fun simpleWatcher(onAfter: () -> Unit): TextWatcher = object : TextWatcher {
@@ -510,383 +1377,7 @@ class MainActivity : ComponentActivity() {
             .start()
     }
 
-    private fun scheduleMetadataFetch(url: String) {
-        if (url == lastFetchedUrl) return
-        fetchJob?.cancel()
-        lastFetchedUrl = url
-
-        binding.videoTitleText.text = "Video bilgisi alınıyor…"
-        binding.videoDurationText.text = "…"
-        showSmooth(binding.metaRow)
-
-        fetchJob = lifecycleScope.launch {
-            delay(320L)
-            try {
-                val meta = withContext(Dispatchers.IO) {
-                    MediaEngine.fetchInfo(applicationContext, url)
-                }
-                if (lastFetchedUrl != url) return@launch
-                videoTitle = meta.title.ifEmpty { null }
-                videoDurationSec = meta.durationSec
-
-                binding.videoTitleText.text = meta.title.ifEmpty { "YouTube videosu" }
-                binding.videoDurationText.text = meta.durationSec?.let { TimeUtils.formatClock(it) } ?: "—"
-                showSmooth(binding.metaRow)
-
-                meta.durationSec?.let { syncSliderToDuration(it) }
-                updateTotalDuration()
-            } catch (_: Throwable) {
-                if (lastFetchedUrl != url) return@launch
-                hideSmooth(binding.metaRow)
-            }
-        }
-    }
-
-    private fun syncSliderToDuration(durationSec: Long) {
-        if (durationSec <= 1L) {
-            binding.rangeSlider.visibility = View.GONE
-            return
-        }
-        suppressRangeCallbacks = true
-        binding.rangeSlider.setDuration(durationSec)
-        binding.startInput.setText(TimeUtils.formatClock(0L))
-        binding.endInput.setText(TimeUtils.formatClock(durationSec))
-        binding.rangeSlider.visibility = View.VISIBLE
-        suppressRangeCallbacks = false
-    }
-
-    private fun setMode(newMode: String) {
-        if (mode == newMode) return
-        DownloadForegroundService.clearTerminalState()
-        mode = newMode
-        val isRange = newMode == "range"
-        animateSegmentPill(
-            indicator = binding.modeIndicator,
-            first = binding.modeFullBtn,
-            second = binding.modeRangeBtn,
-            secondSelected = isRange
-        )
-        if (isRange) {
-            if (videoDurationSec != null && binding.rangeSlider.visibility != View.VISIBLE) {
-                syncSliderToDuration(videoDurationSec!!)
-            }
-            showSmooth(binding.rangePanel)
-        } else {
-            hideSmooth(binding.rangePanel)
-        }
-        updateTotalDuration()
-    }
-
-    private fun setFormat(newFormat: String) {
-        if (format == newFormat) return
-        DownloadForegroundService.clearTerminalState()
-        format = newFormat
-        animateSegmentPill(
-            indicator = binding.formatIndicator,
-            first = binding.formatMp3Btn,
-            second = binding.formatMp4Btn,
-            secondSelected = newFormat == "mp4"
-        )
-    }
-
-    private fun animateSegmentPill(
-        indicator: View,
-        first: TextView,
-        second: TextView,
-        secondSelected: Boolean
-    ) {
-        val targetX = if (secondSelected) indicator.width.toFloat() else 0f
-        indicator.animate().cancel()
-        indicator.animate()
-            .translationX(targetX)
-            .setDuration(140L)
-            .setInterpolator(easeOut)
-            .start()
-
-        val ink = ContextCompat.getColor(this, R.color.ink)
-        val secondary = ContextCompat.getColor(this, R.color.ink_secondary)
-        if (!secondSelected) {
-            first.setTextColor(ink)
-            first.setTypeface(null, Typeface.BOLD)
-            second.setTextColor(secondary)
-            second.setTypeface(null, Typeface.NORMAL)
-        } else {
-            second.setTextColor(ink)
-            second.setTypeface(null, Typeface.BOLD)
-            first.setTextColor(secondary)
-            first.setTypeface(null, Typeface.NORMAL)
-        }
-    }
-
-    private fun getSingleClipSeconds(): Long? {
-        if (TimeUtils.extractYoutubeUrl(binding.urlInput.text?.toString().orEmpty()) == null) {
-            return null
-        }
-        if (mode == "full") {
-            return videoDurationSec?.takeIf { it > 0L }
-        }
-        val s = TimeUtils.parseClock(binding.startInput.text?.toString()) ?: return null
-        val e = TimeUtils.parseClock(binding.endInput.text?.toString()) ?: return null
-        return if (e > s) e - s else null
-    }
-
-    private fun getOnePassSeconds(): Long? {
-        if (appMode == "single") {
-            return getSingleClipSeconds()
-        }
-        var sum = 0L
-        var anyValid = false
-        for (item in multiItems) {
-            val sec = item.getClipSeconds()
-            if (sec != null && sec > 0L) {
-                sum += sec
-                anyValid = true
-            }
-        }
-        return if (anyValid && sum > 0L) sum else null
-    }
-
-    private fun updateTotalDuration() {
-        val onePass = getOnePassSeconds()
-        val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
-        val formatted = if (onePass != null && repeats != null && repeats >= 1) {
-            TimeUtils.formatTotalDuration(onePass * repeats)
-        } else {
-            null
-        }
-        if (formatted == null) {
-            binding.totalDurationText.text = getString(R.string.dash)
-            binding.totalDurationText.setTextColor(ContextCompat.getColor(this, R.color.ink_muted))
-        } else {
-            binding.totalDurationText.text = formatted
-            binding.totalDurationText.setTextColor(ContextCompat.getColor(this, R.color.ink))
-        }
-    }
-
-    private fun collectValidatedSources(): List<VideoSourceSpec>? {
-        if (appMode == "single") {
-            val url = TimeUtils.extractYoutubeUrl(binding.urlInput.text?.toString().orEmpty())
-            if (url == null) {
-                showError("Lütfen geçerli bir YouTube video linki yapıştır.")
-                binding.urlInput.requestFocus()
-                return null
-            }
-            val isRange = mode == "range"
-            var startSec = 0L
-            var endSec = 0L
-            if (isRange) {
-                val s = TimeUtils.parseClock(binding.startInput.text?.toString())
-                val e = TimeUtils.parseClock(binding.endInput.text?.toString())
-                if (s == null || e == null) {
-                    showError("Dakika aralığını 00:00 biçiminde gir.")
-                    return null
-                }
-                if (e <= s) {
-                    showError("Bitiş süresi başlangıç süresinden büyük olmalıdır.")
-                    return null
-                }
-                val dur = videoDurationSec
-                if (dur != null && e > dur) {
-                    showError("Bitiş süresi video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
-                    return null
-                }
-                startSec = s
-                endSec = e
-            }
-            return listOf(
-                VideoSourceSpec(
-                    url = url,
-                    isRange = isRange,
-                    startSec = startSec,
-                    endSec = endSec,
-                    knownTitle = videoTitle,
-                    knownDurationSec = videoDurationSec
-                )
-            )
-        } else {
-            val specs = mutableListOf<VideoSourceSpec>()
-            for ((idx, item) in multiItems.withIndex()) {
-                val label = "Video ${idx + 1}"
-                val url = TimeUtils.extractYoutubeUrl(item.getRawUrl())
-                if (url == null) {
-                    showError("$label için geçerli bir YouTube linki yapıştır.")
-                    item.itemBinding.itemUrlInput.requestFocus()
-                    return null
-                }
-                val isRange = item.itemMode == "range"
-                var startSec = 0L
-                var endSec = 0L
-                if (isRange) {
-                    val s = TimeUtils.parseClock(item.itemBinding.itemStartInput.text?.toString())
-                    val e = TimeUtils.parseClock(item.itemBinding.itemEndInput.text?.toString())
-                    if (s == null || e == null) {
-                        showError("$label dakika aralığını 00:00 biçiminde gir.")
-                        return null
-                    }
-                    if (e <= s) {
-                        showError("$label bitiş süresi başlangıçtan büyük olmalıdır.")
-                        return null
-                    }
-                    val dur = item.durationSec
-                    if (dur != null && e > dur) {
-                        showError("$label bitiş süresi video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
-                        return null
-                    }
-                    startSec = s
-                    endSec = e
-                }
-                specs.add(
-                    VideoSourceSpec(
-                        url = url,
-                        isRange = isRange,
-                        startSec = startSec,
-                        endSec = endSec,
-                        knownTitle = item.title,
-                        knownDurationSec = item.durationSec
-                    )
-                )
-            }
-            if (specs.size < 2) {
-                showError("Birleştirme için en az 2 video ekle.")
-                return null
-            }
-            return specs
-        }
-    }
-
-    private fun validateAndLaunchDownload() {
-        val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
-        if (repeats == null || repeats !in 1..500) {
-            showError("Tekrar sayısı 1 ile 500 arasında olmalıdır.")
-            binding.repeatInput.requestFocus()
-            return
-        }
-
-        if (collectValidatedSources() == null) return
-
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                legacyStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                return
-            }
-        }
-
-        startDownloadPipeline()
-    }
-
-    private fun startDownloadPipeline() {
-        val sources = collectValidatedSources() ?: return
-        val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1
-
-        val serviceIntent = Intent(this, DownloadForegroundService::class.java).apply {
-            action = DownloadForegroundService.ACTION_START
-            putExtra(DownloadForegroundService.EXTRA_URLS, sources.map { it.url }.toTypedArray())
-            putExtra(DownloadForegroundService.EXTRA_IS_RANGES, sources.map { it.isRange }.toBooleanArray())
-            putExtra(DownloadForegroundService.EXTRA_STARTS, sources.map { it.startSec }.toLongArray())
-            putExtra(DownloadForegroundService.EXTRA_ENDS, sources.map { it.endSec }.toLongArray())
-            putExtra(DownloadForegroundService.EXTRA_TITLES, sources.map { it.knownTitle ?: "" }.toTypedArray())
-            putExtra(DownloadForegroundService.EXTRA_DURATIONS, sources.map { it.knownDurationSec ?: -1L }.toLongArray())
-            putExtra(DownloadForegroundService.EXTRA_REPEATS, repeats)
-            putExtra(DownloadForegroundService.EXTRA_FORMAT, format)
-        }
-        ContextCompat.startForegroundService(this, serviceIntent)
-    }
-
-    private fun observeServiceState() {
-        lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
-                DownloadForegroundService.state.collect { st ->
-                    renderState(st)
-                }
-            }
-        }
-    }
-
-    private fun renderState(st: JobState) {
-        when (st) {
-            is JobState.Idle -> {
-                binding.downloadBtn.isEnabled = true
-                binding.downloadBtn.alpha = 1f
-                binding.downloadSpinner.visibility = View.GONE
-                binding.downloadLabel.text = getString(R.string.btn_download)
-                binding.statusRow.visibility = View.GONE
-            }
-
-            is JobState.Running -> {
-                binding.downloadBtn.isEnabled = false
-                binding.downloadBtn.alpha = 0.78f
-                binding.downloadSpinner.visibility = View.VISIBLE
-                binding.downloadLabel.text = st.statusText
-
-                binding.statusRow.visibility = View.VISIBLE
-                binding.statusText.visibility = View.GONE
-                binding.statusActionBtn.visibility = View.VISIBLE
-                binding.statusActionBtn.text = getString(R.string.btn_cancel)
-                binding.statusActionBtn.paintFlags = binding.statusActionBtn.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
-                binding.statusActionBtn.setTextColor(ContextCompat.getColor(this, R.color.ink_secondary))
-                binding.statusActionBtn.setOnClickListener {
-                    val cancelIntent = Intent(this, DownloadForegroundService::class.java).apply {
-                        action = DownloadForegroundService.ACTION_CANCEL
-                    }
-                    startService(cancelIntent)
-                }
-            }
-
-            is JobState.Success -> {
-                binding.downloadBtn.isEnabled = true
-                binding.downloadBtn.alpha = 1f
-                binding.downloadSpinner.visibility = View.GONE
-                binding.downloadLabel.text = getString(R.string.btn_downloaded)
-
-                binding.statusRow.visibility = View.VISIBLE
-                binding.statusText.visibility = View.VISIBLE
-                binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.ink_secondary))
-                binding.statusText.text = "İndirilenler'e kaydedildi (${TimeUtils.formatSize(st.sizeBytes)})"
-
-                binding.statusActionBtn.visibility = View.VISIBLE
-                binding.statusActionBtn.text = getString(R.string.btn_open)
-                binding.statusActionBtn.setTextColor(ContextCompat.getColor(this, R.color.ink))
-                binding.statusActionBtn.paintFlags = binding.statusActionBtn.paintFlags or Paint.UNDERLINE_TEXT_FLAG
-                binding.statusActionBtn.setOnClickListener {
-                    openDownloadedFile(st.uri, st.mimeType)
-                }
-            }
-
-            is JobState.Error -> {
-                binding.downloadBtn.isEnabled = true
-                binding.downloadBtn.alpha = 1f
-                binding.downloadSpinner.visibility = View.GONE
-                binding.downloadLabel.text = getString(R.string.btn_download)
-                showError(st.message)
-            }
-        }
-    }
-
-    private fun showError(msg: String) {
-        binding.statusRow.visibility = View.VISIBLE
-        binding.statusText.visibility = View.VISIBLE
-        binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.danger))
-        binding.statusText.text = msg
-        binding.statusActionBtn.visibility = View.GONE
-    }
-
-    private fun openDownloadedFile(uri: Uri, mimeType: String) {
-        try {
-            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mimeType)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(Intent.createChooser(viewIntent, "Dosyayı aç"))
-        } catch (_: Throwable) {
-            Toast.makeText(this, "Dosya İndirilenler / Kuran Tekrar klasöründe", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private inner class MultiItemController(val itemBinding: ItemVideoSourceBinding) {
+    private inner class VideoItemController(val itemBinding: ItemVideoSourceBinding) {
         var itemMode: String = "full"
             private set
         var title: String? = null
@@ -906,9 +1397,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            itemBinding.itemRemoveBtn.setOnClickListener {
-                removeMultiVideoCard(this)
-            }
+            attachDragReorder(this)
+
+            itemBinding.itemRemoveBtn.setOnClickListener { removeVideoCard(this) }
 
             itemBinding.itemPasteBtn.setOnClickListener {
                 val clip = readClipboardUrl() ?: return@setOnClickListener
@@ -1110,6 +1601,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val MAX_MULTI_VIDEOS = 10
+        private const val TAB_LIBRARY = 0
+        private const val TAB_CREATE = 1
+        private const val MAX_VIDEOS = 10
     }
 }
