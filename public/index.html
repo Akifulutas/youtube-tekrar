@@ -16,6 +16,16 @@
 <body>
   <main class="shell">
     <form id="loop-form" class="card" novalidate>
+      <!-- En üst mod seçici: Tek video | Daha çok video (Başlığın üstünde) -->
+      <div class="segmented top-mode-seg" role="radiogroup" aria-label="Video modu">
+        <button type="button" id="app-mode-single" class="seg-btn is-active" role="radio" aria-checked="true">
+          Tek video
+        </button>
+        <button type="button" id="app-mode-multi" class="seg-btn" role="radio" aria-checked="false">
+          Daha çok video
+        </button>
+      </div>
+
       <h1 id="app-title" class="title">Yasemin'in Kuran Tekrarlayıcısı</h1>
 
       <!-- 1. Adım: yt1s üzerinden indir -->
@@ -35,78 +45,86 @@
         </div>
       </section>
 
-      <!-- 2. Adım: İndirilen dosyayı yükle -->
-      <section class="field step-row">
-        <span class="step-num" aria-hidden="true">2</span>
-        <div class="step-body">
-          <div id="file-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Teyze burada seç dosyayı">
-            <input
-              id="file-input"
-              type="file"
-              class="file-native"
-            >
-            <span id="dropzone-text" class="dropzone-text">Teyze burada seç dosyayı</span>
-            <span id="dropzone-hint" class="dropzone-hint"></span>
-          </div>
-          <div id="file-meta" class="meta" aria-live="polite" hidden>
-            <span id="file-name" class="meta-title"></span>
-            <span id="file-duration" class="meta-duration mono"></span>
-          </div>
-        </div>
-      </section>
-
-      <!-- 3. Adım: Süre Seçimi -->
-      <section class="field">
-        <span class="label" id="mode-label">3. Süre</span>
-        <div class="segmented" role="radiogroup" aria-labelledby="mode-label">
-          <button type="button" id="mode-full" class="seg-btn is-active" role="radio" aria-checked="true" data-mode="full">
-            Videonun tamamı
-          </button>
-          <button type="button" id="mode-range" class="seg-btn" role="radio" aria-checked="false" data-mode="range">
-            Dakika aralığı
-          </button>
-        </div>
-
-        <div id="range-panel" class="range-panel" hidden>
-          <div class="range-inputs">
-            <div class="sub-field">
-              <label for="start-input" class="sub-label">Başlangıç</label>
+      <!-- TEK VİDEO BÖLÜMÜ -->
+      <div id="single-section" class="section-group">
+        <!-- 2. Adım: İndirilen dosyayı yükle -->
+        <section class="field step-row">
+          <span class="step-num" aria-hidden="true">2</span>
+          <div class="step-body">
+            <div id="file-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Teyze burada seç dosyayı">
               <input
-                id="start-input"
-                type="text"
-                class="input mono"
-                value="00:00"
-                placeholder="00:00"
-                autocomplete="off"
+                id="file-input"
+                type="file"
+                class="file-native"
               >
+              <span id="dropzone-text" class="dropzone-text">Teyze burada seç dosyayı</span>
+              <span id="dropzone-hint" class="dropzone-hint"></span>
             </div>
-            <span class="range-sep" aria-hidden="true">–</span>
-            <div class="sub-field">
-              <label for="end-input" class="sub-label">Bitiş</label>
-              <input
-                id="end-input"
-                type="text"
-                class="input mono"
-                value="01:00"
-                placeholder="05:00"
-                autocomplete="off"
-              >
+            <div id="file-meta" class="meta" aria-live="polite" hidden>
+              <span id="file-name" class="meta-title"></span>
+              <span id="file-duration" class="meta-duration mono"></span>
             </div>
           </div>
+        </section>
 
-          <div id="range-slider-wrap" class="slider-wrap" hidden>
-            <div class="slider-track">
-              <div id="slider-fill" class="slider-fill"></div>
-            </div>
-            <input id="slider-start" type="range" class="range-thumb" min="0" max="60" value="0" step="1" aria-label="Başlangıç saniyesi">
-            <input id="slider-end" type="range" class="range-thumb" min="0" max="60" value="60" step="1" aria-label="Bitiş saniyesi">
+        <!-- 3. Adım: Süre Seçimi -->
+        <section class="field">
+          <span class="label" id="mode-label">3. Süre</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="mode-label">
+            <button type="button" id="mode-full" class="seg-btn is-active" role="radio" aria-checked="true" data-mode="full">
+              Videonun tamamı
+            </button>
+            <button type="button" id="mode-range" class="seg-btn" role="radio" aria-checked="false" data-mode="range">
+              Dakika aralığı
+            </button>
           </div>
-        </div>
-      </section>
 
-      <!-- 4. Adım: Tekrar Sayısı ve Toplam Süre -->
+          <div id="range-panel" class="range-panel" hidden>
+            <div class="range-inputs">
+              <div class="sub-field">
+                <label for="start-input" class="sub-label">Başlangıç</label>
+                <input
+                  id="start-input"
+                  type="text"
+                  class="input mono"
+                  value="00:00"
+                  placeholder="00:00"
+                  autocomplete="off"
+                >
+              </div>
+              <span class="range-sep" aria-hidden="true">–</span>
+              <div class="sub-field">
+                <label for="end-input" class="sub-label">Bitiş</label>
+                <input
+                  id="end-input"
+                  type="text"
+                  class="input mono"
+                  placeholder="05:00"
+                  autocomplete="off"
+                >
+              </div>
+            </div>
+
+            <div id="range-slider-wrap" class="slider-wrap" hidden>
+              <div class="slider-track">
+                <div id="slider-fill" class="slider-fill"></div>
+              </div>
+              <input id="slider-start" type="range" class="range-thumb" min="0" max="60" value="0" step="1" aria-label="Başlangıç saniyesi">
+              <input id="slider-end" type="range" class="range-thumb" min="0" max="60" value="60" step="1" aria-label="Bitiş saniyesi">
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- DAHA ÇOK VİDEO BÖLÜMÜ -->
+      <div id="multi-section" class="section-group" hidden>
+        <div id="multi-list" class="multi-list"></div>
+        <button type="button" id="add-video-btn" class="add-video-btn">+ Video ekle</button>
+      </div>
+
+      <!-- Tekrar Sayısı ve Toplam Süre -->
       <section class="field">
-        <label for="repeat-input" class="label">4. Kaç tekrar</label>
+        <label id="repeat-label" for="repeat-input" class="label">4. Kaç tekrar</label>
         <div class="repeat-row">
           <div class="repeat-input-wrap">
             <button type="button" id="repeat-minus" class="stepper-btn" aria-label="Tekrarı azalt">−</button>
@@ -129,7 +147,7 @@
         </div>
       </section>
 
-      <!-- 5. Adım: Format -->
+      <!-- Format -->
       <section class="field">
         <span class="label" id="format-label">5. Format</span>
         <div class="segmented" role="radiogroup" aria-labelledby="format-label">

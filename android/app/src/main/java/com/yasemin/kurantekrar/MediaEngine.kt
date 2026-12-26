@@ -6,6 +6,7 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Process
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.yausername.ffmpeg.FFmpeg
@@ -23,6 +24,15 @@ import java.util.concurrent.atomic.AtomicReference
 data class VideoMeta(
     val title: String,
     val durationSec: Long?
+)
+
+data class VideoSourceSpec(
+    val url: String,
+    val isRange: Boolean,
+    val startSec: Long,
+    val endSec: Long,
+    val knownTitle: String? = null,
+    val knownDurationSec: Long? = null
 )
 
 data class DownloadOutput(
@@ -44,7 +54,7 @@ object MediaEngine {
     private var updatedThisSession = false
 
     private val activeYtdlpProcessId = AtomicReference<String?>(null)
-    private val activeFfmpegProcess = AtomicReference<Process?>(null)
+    private val activeFfmpegProcess = AtomicReference<java.lang.Process?>(null)
     private val canceled = AtomicBoolean(false)
 
     class UserCanceledException : Exception("İndirme iptal edildi.")
@@ -160,7 +170,7 @@ object MediaEngine {
     }
 
     fun fetchInfo(context: Context, url: String): VideoMeta {
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
         val appContext = context.applicationContext
         ensureInitialized(appContext)
 
@@ -186,19 +196,16 @@ object MediaEngine {
         }
     }
 
-    fun downloadAndRepeat(
+    fun downloadMergeAndRepeat(
         context: Context,
-        url: String,
-        isRange: Boolean,
-        startSec: Long,
-        endSec: Long,
+        sources: List<VideoSourceSpec>,
         repeats: Int,
         format: String,
-        knownTitle: String?,
-        knownDurationSec: Long?,
         onProgress: (String, Int) -> Unit
     ): DownloadOutput {
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        if (sources.isEmpty()) throw IllegalArgumentException("En az bir video seçmelisin.")
+
         val appContext = context.applicationContext
         resetCancel()
         ensureInitialized(appContext) { msg -> onProgress(msg, -1) }
@@ -210,97 +217,122 @@ object MediaEngine {
             throw IOException("Geçici çalışma klasörü oluşturulamadı.")
         }
 
+        val isMulti = sources.size > 1
+        val clipExt = if (format == "mp3") "mp3" else "mp4"
+
         try {
-            // Fetch title & duration if user hit Download before metadata finished loading
-            var title = knownTitle?.trim().orEmpty()
-            var totalVideoDur = knownDurationSec
-            if (title.isEmpty() || totalVideoDur == null) {
-                onProgress("Video bilgisi alınıyor…", -1)
-                try {
-                    val meta = fetchInfo(appContext, url)
-                    if (title.isEmpty()) title = meta.title
-                    if (totalVideoDur == null) totalVideoDur = meta.durationSec
-                } catch (_: Throwable) {
-                    // Proceed even if metadata probe fails
+            // Estimate combined one-pass duration up front so multi-video MP3 uses unified bitrate & channels
+            val resolvedMeta = sources.mapIndexed { idx, src ->
+                checkCanceled()
+                var title = src.knownTitle?.trim().orEmpty()
+                var dur = src.knownDurationSec
+                if (title.isEmpty() || dur == null) {
+                    val prefix = if (isMulti) "Video ${idx + 1}/${sources.size}: " else ""
+                    onProgress("${prefix}Bilgi alınıyor…", -1)
+                    try {
+                        val meta = fetchInfo(appContext, src.url)
+                        if (title.isEmpty()) title = meta.title
+                        if (dur == null) dur = meta.durationSec
+                    } catch (_: Throwable) {
+                    }
                 }
-            }
-            checkCanceled()
-
-            if (isRange && totalVideoDur != null && totalVideoDur > 0L) {
-                if (startSec < 0L || startSec >= totalVideoDur || endSec > totalVideoDur || endSec <= startSec) {
-                    throw IllegalArgumentException(
-                        "Dakika aralığı video süresini (${TimeUtils.formatClock(totalVideoDur)}) aşamaz."
-                    )
+                if (src.isRange && dur != null && dur > 0L) {
+                    if (src.startSec < 0L || src.startSec >= dur || src.endSec > dur || src.endSec <= src.startSec) {
+                        val label = if (isMulti) "Video ${idx + 1} aralığı" else "Dakika aralığı"
+                        throw IllegalArgumentException("$label video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
+                    }
                 }
+                val clipDur = if (src.isRange) (src.endSec - src.startSec).coerceAtLeast(1L) else (dur ?: 0L)
+                Triple(title, dur, clipDur)
             }
 
-            val clipDurationSec = if (isRange) {
-                (endSec - startSec).coerceAtLeast(1L)
+            val totalOnePassSec = resolvedMeta.sumOf { it.third }
+            val unifiedMp3Bitrate = when {
+                totalOnePassSec > 3600L -> "64k"
+                totalOnePassSec > 900L -> "96k"
+                else -> "128k"
+            }
+            val unifiedMp3Channels = if (totalOnePassSec > 3600L) "1" else "2"
+
+            val clipFiles = mutableListOf<File>()
+
+            sources.forEachIndexed { idx, src ->
+                checkCanceled()
+                val prefix = if (isMulti) "Video ${idx + 1}/${sources.size} " else ""
+                val itemDir = File(workDir, "src_$idx").apply { mkdirs() }
+                val clipDurSec = resolvedMeta[idx].third
+
+                var needsLocalTrim = false
+                val rawFile = downloadSource(
+                    appContext = appContext,
+                    url = src.url,
+                    itemDir = itemDir,
+                    format = format,
+                    isRange = src.isRange,
+                    startSec = src.startSec,
+                    endSec = src.endSec,
+                    labelPrefix = prefix,
+                    onNeedsLocalTrim = { needsLocalTrim = it },
+                    onProgress = onProgress
+                )
+                checkCanceled()
+
+                val clipFile = File(workDir, "clip_$idx.$clipExt")
+                prepareSingleClip(
+                    appContext = appContext,
+                    rawFile = rawFile,
+                    clipFile = clipFile,
+                    format = format,
+                    forceUnifiedSpec = isMulti,
+                    unifiedMp3Bitrate = unifiedMp3Bitrate,
+                    unifiedMp3Channels = unifiedMp3Channels,
+                    needsLocalTrim = needsLocalTrim,
+                    startSec = src.startSec,
+                    clipDurationSec = clipDurSec,
+                    labelPrefix = prefix,
+                    onProgress = onProgress
+                )
+                itemDir.deleteRecursively()
+                checkCanceled()
+
+                if (!clipFile.exists() || clipFile.length() <= 0L) {
+                    throw IOException("${prefix}hazırlanamadı.")
+                }
+                clipFiles.add(clipFile)
+            }
+
+            // Merge all clips + repeat N times in a single lossless concat pass!
+            val finalTempFile = if (clipFiles.size == 1 && repeats == 1) {
+                clipFiles[0]
             } else {
-                totalVideoDur ?: 0L
-            }
-
-            // Step 1: Download 1x media with yt-dlp
-            var needsLocalTrim = false
-            val rawFile = downloadSource(
-                appContext = appContext,
-                url = url,
-                workDir = workDir,
-                format = format,
-                isRange = isRange,
-                startSec = startSec,
-                endSec = endSec,
-                onNeedsLocalTrim = { needsLocalTrim = it },
-                onProgress = onProgress
-            )
-            checkCanceled()
-
-            // Step 2: Prepare clean single clip (trim if needed + optimize audio compression)
-            val clipExt = if (format == "mp3") "mp3" else "mp4"
-            val clipFile = File(workDir, "clip.$clipExt")
-            prepareSingleClip(
-                appContext = appContext,
-                rawFile = rawFile,
-                clipFile = clipFile,
-                format = format,
-                needsLocalTrim = needsLocalTrim,
-                startSec = startSec,
-                clipDurationSec = clipDurationSec,
-                onProgress = onProgress
-            )
-            rawFile.delete()
-            checkCanceled()
-
-            if (!clipFile.exists() || clipFile.length() <= 0L) {
-                throw IOException("Medya dosyası oluşturulamadı.")
-            }
-
-            // Step 3: Lossless native FFmpeg repeat (stream copy -> instant, tiny RAM even for 10h!)
-            val finalTempFile = if (repeats > 1) {
-                onProgress("Tekrarlanıyor (${repeats}x)…", -1)
+                val stageText = when {
+                    isMulti && repeats > 1 -> "Birleştiriliyor ve tekrarlanıyor (${repeats}x)…"
+                    isMulti -> "Videolar birleştiriliyor…"
+                    else -> "Tekrarlanıyor (${repeats}x)…"
+                }
+                onProgress(stageText, -1)
                 val outFile = File(workDir, "final.$clipExt")
-                concatLossless(
+                concatClipsLossless(
                     appContext = appContext,
                     workDir = workDir,
-                    clipFile = clipFile,
+                    clipFiles = clipFiles,
                     outFile = outFile,
                     repeats = repeats,
                     format = format
                 )
-                clipFile.delete()
+                clipFiles.forEach { it.delete() }
                 outFile
-            } else {
-                clipFile
             }
             checkCanceled()
 
             if (!finalTempFile.exists() || finalTempFile.length() <= 0L) {
-                throw IOException("Tekrarlı dosya oluşturulamadı.")
+                throw IOException("Birleşik dosya oluşturulamadı.")
             }
 
-            // Step 4: Save to Android Downloads/Kuran Tekrar
             onProgress("İndirilenler'e kaydediliyor…", 98)
-            val outName = TimeUtils.sanitizeFilename(title.ifEmpty { "kuran" }, repeats, clipExt)
+            val firstTitle = resolvedMeta.firstOrNull()?.first.orEmpty().ifEmpty { "kuran" }
+            val combinedTitle = if (isMulti) "$firstTitle ve ${sources.size - 1} video" else firstTitle
+            val outName = TimeUtils.sanitizeFilename(combinedTitle, repeats, clipExt)
             val mimeType = if (format == "mp3") "audio/mpeg" else "video/mp4"
             return saveToDownloads(appContext, finalTempFile, outName, mimeType)
         } finally {
@@ -313,20 +345,21 @@ object MediaEngine {
     private fun downloadSource(
         appContext: Context,
         url: String,
-        workDir: File,
+        itemDir: File,
         format: String,
         isRange: Boolean,
         startSec: Long,
         endSec: Long,
+        labelPrefix: String,
         onNeedsLocalTrim: (Boolean) -> Unit,
         onProgress: (String, Int) -> Unit
     ): File {
-        fun cleanWorkFiles() {
-            workDir.listFiles()?.forEach { it.delete() }
+        fun cleanDir() {
+            itemDir.listFiles()?.forEach { it.delete() }
         }
 
         fun runYtdlp(useSections: Boolean): File {
-            cleanWorkFiles()
+            cleanDir()
             val req = YoutubeDLRequest(url)
             req.addOption("--no-playlist")
             req.addOption("--no-warnings")
@@ -349,35 +382,33 @@ object MediaEngine {
                 req.addOption("--download-sections", "*${startSec}-${endSec}")
             }
 
-            req.addOption("-o", File(workDir, "raw.%(ext)s").absolutePath)
+            req.addOption("-o", File(itemDir, "raw.%(ext)s").absolutePath)
 
             val pid = "kuran-${UUID.randomUUID().toString().take(8)}"
             activeYtdlpProcessId.set(pid)
             try {
-                onProgress("İndiriliyor…", 0)
+                onProgress("${labelPrefix}indiriliyor…", 0)
                 YoutubeDL.getInstance().execute(req, pid) { progress, _, _ ->
                     if (!canceled.get()) {
                         val pct = progress.toInt().coerceIn(0, 100)
                         if (pct > 0) {
-                            onProgress("İndiriliyor %$pct…", pct)
+                            onProgress("${labelPrefix}indiriliyor %$pct…", pct)
                         }
                     }
                 }
-            } catch (e: YoutubeDL.CanceledException) {
+            } catch (_: YoutubeDL.CanceledException) {
                 throw UserCanceledException()
             } finally {
                 activeYtdlpProcessId.compareAndSet(pid, null)
             }
 
             checkCanceled()
-            val downloaded = workDir.listFiles()
+            return itemDir.listFiles()
                 ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && it.length() > 0L }
                 ?.maxByOrNull { it.length() }
-                ?: throw IOException("İndirilen dosya bulunamadı.")
-            return downloaded
+                ?: throw IOException("${labelPrefix}indirilen dosya bulunamadı.")
         }
 
-        // Attempt 1: try direct section download when range mode is active
         if (isRange) {
             try {
                 onNeedsLocalTrim(false)
@@ -385,12 +416,10 @@ object MediaEngine {
             } catch (e: UserCanceledException) {
                 throw e
             } catch (_: Throwable) {
-                // Fall back to full download + local FFmpeg trim
                 checkCanceled()
             }
         }
 
-        // Attempt 2: full download (with 1 automatic yt-dlp update retry if YouTube changed extractor)
         onNeedsLocalTrim(isRange)
         return try {
             runYtdlp(useSections = false)
@@ -412,29 +441,30 @@ object MediaEngine {
         rawFile: File,
         clipFile: File,
         format: String,
+        forceUnifiedSpec: Boolean,
+        unifiedMp3Bitrate: String,
+        unifiedMp3Channels: String,
         needsLocalTrim: Boolean,
         startSec: Long,
         clipDurationSec: Long,
+        labelPrefix: String,
         onProgress: (String, Int) -> Unit
     ) {
         if (format == "mp3") {
             val isVeryLong = clipDurationSec > 3600L || rawFile.length() > 60L * 1024L * 1024L
-            val isMedium = clipDurationSec > 900L || rawFile.length() > 15L * 1024L * 1024L
+            val bitrate = if (forceUnifiedSpec) unifiedMp3Bitrate else when {
+                isVeryLong -> "64k"
+                clipDurationSec > 900L || rawFile.length() > 15L * 1024L * 1024L -> "96k"
+                else -> "128k"
+            }
+            val channels = if (forceUnifiedSpec) unifiedMp3Channels else if (isVeryLong) "1" else "2"
 
-            // Instant lossless copy when already mp3 and not needing trim/compression
-            if (!needsLocalTrim && rawFile.extension.equals("mp3", ignoreCase = true) && !isVeryLong) {
-                onProgress("Hazırlanıyor…", -1)
+            if (!forceUnifiedSpec && !needsLocalTrim && rawFile.extension.equals("mp3", ignoreCase = true) && !isVeryLong) {
+                onProgress("${labelPrefix}hazırlanıyor…", -1)
                 if (rawFile.renameTo(clipFile)) return
             }
 
-            onProgress(if (needsLocalTrim) "Kesiliyor ve sıkıştırılıyor…" else "MP3 hazırlanıyor…", -1)
-            val bitrate = when {
-                isVeryLong -> "64k"
-                isMedium -> "96k"
-                else -> "128k"
-            }
-            val channels = if (isVeryLong) "1" else "2"
-
+            onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP3 hazırlanıyor…", -1)
             val args = mutableListOf("-hide_banner", "-loglevel", "error", "-y")
             if (needsLocalTrim && clipDurationSec > 0L) {
                 args.addAll(listOf("-ss", startSec.toString()))
@@ -456,59 +486,63 @@ object MediaEngine {
             )
             runFfmpeg(appContext, args, rawFile.parentFile!!)
         } else {
-            // MP4
-            if (!needsLocalTrim && rawFile.extension.equals("mp4", ignoreCase = true)) {
-                onProgress("Hazırlanıyor…", -1)
-                if (rawFile.renameTo(clipFile)) return
-            }
+            // Single-video MP4 keeps lossless fast path; multi-video MP4 normalizes to unified H.264/AAC spec
+            if (!forceUnifiedSpec) {
+                if (!needsLocalTrim && rawFile.extension.equals("mp4", ignoreCase = true)) {
+                    onProgress("${labelPrefix}hazırlanıyor…", -1)
+                    if (rawFile.renameTo(clipFile)) return
+                }
 
-            onProgress(if (needsLocalTrim) "Video kesiliyor…" else "MP4 hazırlanıyor…", -1)
-            val copyArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y")
-            if (needsLocalTrim && clipDurationSec > 0L) {
-                copyArgs.addAll(listOf("-ss", startSec.toString()))
-            }
-            copyArgs.addAll(listOf("-i", rawFile.absolutePath))
-            if (needsLocalTrim && clipDurationSec > 0L) {
-                copyArgs.addAll(listOf("-t", clipDurationSec.toString()))
-            }
-            copyArgs.addAll(
-                listOf(
-                    "-map", "0:v:0",
-                    "-map", "0:a:0?",
-                    "-c", "copy",
-                    "-movflags", "+faststart",
-                    clipFile.absolutePath
+                onProgress(if (needsLocalTrim) "${labelPrefix}kesiliyor…" else "${labelPrefix}MP4 hazırlanıyor…", -1)
+                val copyArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y")
+                if (needsLocalTrim && clipDurationSec > 0L) copyArgs.addAll(listOf("-ss", startSec.toString()))
+                copyArgs.addAll(listOf("-i", rawFile.absolutePath))
+                if (needsLocalTrim && clipDurationSec > 0L) copyArgs.addAll(listOf("-t", clipDurationSec.toString()))
+                copyArgs.addAll(
+                    listOf(
+                        "-map", "0:v:0",
+                        "-map", "0:a:0?",
+                        "-c", "copy",
+                        "-movflags", "+faststart",
+                        clipFile.absolutePath
+                    )
                 )
-            )
-
-            try {
-                runFfmpeg(appContext, copyArgs, rawFile.parentFile!!)
-                if (clipFile.exists() && clipFile.length() > 0L) return
-            } catch (e: UserCanceledException) {
-                throw e
-            } catch (_: Throwable) {
-                clipFile.delete()
+                try {
+                    runFfmpeg(appContext, copyArgs, rawFile.parentFile!!)
+                    if (clipFile.exists() && clipFile.length() > 0L) return
+                } catch (e: UserCanceledException) {
+                    throw e
+                } catch (_: Throwable) {
+                    clipFile.delete()
+                }
             }
 
-            // Fallback re-encode if container/codec wasn't directly MP4-copyable
+            onProgress("${labelPrefix}video hazırlanıyor…", -1)
             val transArgs = mutableListOf("-hide_banner", "-loglevel", "error", "-y")
-            if (needsLocalTrim && clipDurationSec > 0L) {
-                transArgs.addAll(listOf("-ss", startSec.toString()))
-            }
+            if (needsLocalTrim && clipDurationSec > 0L) transArgs.addAll(listOf("-ss", startSec.toString()))
             transArgs.addAll(listOf("-i", rawFile.absolutePath))
-            if (needsLocalTrim && clipDurationSec > 0L) {
-                transArgs.addAll(listOf("-t", clipDurationSec.toString()))
+            if (needsLocalTrim && clipDurationSec > 0L) transArgs.addAll(listOf("-t", clipDurationSec.toString()))
+            transArgs.addAll(listOf("-map", "0:v:0", "-map", "0:a:0?"))
+            if (forceUnifiedSpec) {
+                // Identical geometry, framerate, timescale, and audio params so multi-video concat is 100% glitch-free
+                transArgs.addAll(
+                    listOf(
+                        "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+                        "-video_track_timescale", "90000"
+                    )
+                )
+            } else {
+                transArgs.addAll(listOf("-pix_fmt", "yuv420p"))
             }
             transArgs.addAll(
                 listOf(
-                    "-map", "0:v:0",
-                    "-map", "0:a:0?",
                     "-c:v", "libx264",
                     "-preset", "ultrafast",
                     "-crf", "23",
-                    "-pix_fmt", "yuv420p",
                     "-c:a", "aac",
                     "-b:a", "128k",
+                    "-ar", "44100",
+                    "-ac", "2",
                     "-movflags", "+faststart",
                     clipFile.absolutePath
                 )
@@ -517,19 +551,21 @@ object MediaEngine {
         }
     }
 
-    private fun concatLossless(
+    private fun concatClipsLossless(
         appContext: Context,
         workDir: File,
-        clipFile: File,
+        clipFiles: List<File>,
         outFile: File,
         repeats: Int,
         format: String
     ) {
         val listFile = File(workDir, "list.txt")
         listFile.bufferedWriter().use { w ->
-            val safeName = clipFile.name.replace("'", "'\\''")
             repeat(repeats) {
-                w.write("file '$safeName'\n")
+                for (clip in clipFiles) {
+                    val safeName = clip.name.replace("'", "'\\''")
+                    w.write("file '$safeName'\n")
+                }
             }
         }
 
@@ -585,7 +621,7 @@ object MediaEngine {
             if (code != 0) {
                 throw IOException("FFmpeg hatası ($code): ${output.toString().trim().take(240)}")
             }
-        } catch (e: InterruptedException) {
+        } catch (_: InterruptedException) {
             proc.destroy()
             throw UserCanceledException()
         } finally {

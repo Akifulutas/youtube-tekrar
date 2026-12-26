@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.Process
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
@@ -29,6 +30,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.yasemin.kurantekrar.databinding.ActivityMainBinding
+import com.yasemin.kurantekrar.databinding.ItemVideoSourceBinding
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -39,14 +41,17 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var binding: ActivityMainBinding
 
-    private var mode: String = "full"   // "full" | "range"
-    private var format: String = "mp3"  // "mp3" | "mp4"
+    private var appMode: String = "single" // "single" | "multi"
+    private var mode: String = "full"      // single mode: "full" | "range"
+    private var format: String = "mp3"     // "mp3" | "mp4"
+
     private var videoTitle: String? = null
     private var videoDurationSec: Long? = null
     private var lastFetchedUrl: String? = null
     private var fetchJob: Job? = null
     private var suppressRangeCallbacks = false
 
+    private val multiItems = mutableListOf<MultiItemController>()
     private val easeOut = DecelerateInterpolator(1.6f)
 
     private val legacyStoragePermissionLauncher = registerForActivityResult(
@@ -94,6 +99,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         fetchJob?.cancel()
+        multiItems.forEach { it.dispose() }
+        binding.appModeIndicator.animate().cancel()
         binding.modeIndicator.animate().cancel()
         binding.formatIndicator.animate().cancel()
         binding.rangePanel.animate().cancel()
@@ -111,6 +118,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setupSegmentIndicators() {
+        binding.appModeSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
+            val innerW = (container.width - container.paddingLeft - container.paddingRight) / 2
+            if (innerW > 0 && binding.appModeIndicator.layoutParams.width != innerW) {
+                binding.appModeIndicator.layoutParams = binding.appModeIndicator.layoutParams.apply { width = innerW }
+                binding.appModeIndicator.translationX = if (appMode == "multi") innerW.toFloat() else 0f
+            }
+        }
         binding.modeSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
             val innerW = (container.width - container.paddingLeft - container.paddingRight) / 2
             if (innerW > 0 && binding.modeIndicator.layoutParams.width != innerW) {
@@ -132,35 +146,48 @@ class MainActivity : ComponentActivity() {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
             val url = TimeUtils.extractYoutubeUrl(shared) ?: shared?.trim()
             if (!url.isNullOrBlank()) {
-                binding.urlInput.setText(url)
-                binding.urlInput.setSelection(url.length)
-                scheduleMetadataFetch(url)
+                if (appMode == "multi") {
+                    val emptyTarget = multiItems.firstOrNull { it.getRawUrl().isBlank() }
+                        ?: if (multiItems.size < MAX_MULTI_VIDEOS) addMultiVideoCard() else multiItems.last()
+                    emptyTarget.setUrl(url)
+                } else {
+                    binding.urlInput.setText(url)
+                    binding.urlInput.setSelection(url.length)
+                    scheduleMetadataFetch(url)
+                }
             }
         }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupListeners() {
-        binding.pasteBtn.setOnClickListener {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
-            if (clipText.isNullOrBlank()) {
-                Toast.makeText(this, "Panoda link yok", Toast.LENGTH_SHORT).show()
+        binding.tabSingleBtn.setOnClickListener { setAppMode("single") }
+        binding.tabMultiBtn.setOnClickListener { setAppMode("multi") }
+
+        binding.addVideoBtn.setOnClickListener {
+            if (multiItems.size >= MAX_MULTI_VIDEOS) {
+                Toast.makeText(this, "En fazla $MAX_MULTI_VIDEOS video eklenebilir", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            val cleaned = TimeUtils.extractYoutubeUrl(clipText) ?: clipText
-            binding.urlInput.setText(cleaned)
-            binding.urlInput.setSelection(cleaned.length)
             DownloadForegroundService.clearTerminalState()
-            scheduleMetadataFetch(cleaned)
+            addMultiVideoCard(animate = true)
+            updateTotalDuration()
+        }
+
+        binding.pasteBtn.setOnClickListener {
+            val clip = readClipboardUrl() ?: return@setOnClickListener
+            binding.urlInput.setText(clip)
+            binding.urlInput.setSelection(clip.length)
+            DownloadForegroundService.clearTerminalState()
+            scheduleMetadataFetch(clip)
         }
 
         binding.urlInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                val raw = s?.toString().orEmpty()
-                val extracted = TimeUtils.extractYoutubeUrl(raw)
+                DownloadForegroundService.clearTerminalState()
+                val extracted = TimeUtils.extractYoutubeUrl(s?.toString().orEmpty())
                 if (extracted != null) {
                     scheduleMetadataFetch(extracted)
                 } else {
@@ -183,11 +210,12 @@ class MainActivity : ComponentActivity() {
 
         binding.startInput.addTextChangedListener(simpleWatcher {
             if (suppressRangeCallbacks) return@simpleWatcher
+            DownloadForegroundService.clearTerminalState()
             val start = TimeUtils.parseClock(binding.startInput.text?.toString())
             val dur = videoDurationSec
             if (start != null && dur != null && dur > 1L) {
                 val maxStart = (dur - 1L).coerceAtLeast(0L)
-                var clampedStart = start.coerceIn(0L, maxStart)
+                val clampedStart = start.coerceIn(0L, maxStart)
                 if (start > maxStart) {
                     suppressRangeCallbacks = true
                     val formatted = TimeUtils.formatClock(clampedStart)
@@ -198,9 +226,8 @@ class MainActivity : ComponentActivity() {
                 val currentEnd = binding.rangeSlider.getEndSec().coerceIn(clampedStart + 1L, dur)
                 suppressRangeCallbacks = true
                 binding.rangeSlider.setRange(clampedStart, currentEnd)
-                if (currentEnd != (TimeUtils.parseClock(binding.endInput.text?.toString()) ?: currentEnd) &&
-                    (TimeUtils.parseClock(binding.endInput.text?.toString()) ?: currentEnd) <= clampedStart
-                ) {
+                val parsedEnd = TimeUtils.parseClock(binding.endInput.text?.toString())
+                if (parsedEnd != null && parsedEnd <= clampedStart) {
                     binding.endInput.setText(TimeUtils.formatClock(currentEnd))
                 }
                 suppressRangeCallbacks = false
@@ -210,10 +237,11 @@ class MainActivity : ComponentActivity() {
 
         binding.endInput.addTextChangedListener(simpleWatcher {
             if (suppressRangeCallbacks) return@simpleWatcher
+            DownloadForegroundService.clearTerminalState()
             val end = TimeUtils.parseClock(binding.endInput.text?.toString())
             val dur = videoDurationSec
             if (end != null && dur != null && dur > 1L) {
-                var clampedEnd = end.coerceIn(1L, dur)
+                val clampedEnd = end.coerceIn(1L, dur)
                 if (end > dur) {
                     suppressRangeCallbacks = true
                     val formatted = TimeUtils.formatClock(clampedEnd)
@@ -237,6 +265,7 @@ class MainActivity : ComponentActivity() {
 
         binding.rangeSlider.onRangeChanged = { s, e, fromUser ->
             if (fromUser && !suppressRangeCallbacks) {
+                DownloadForegroundService.clearTerminalState()
                 suppressRangeCallbacks = true
                 binding.startInput.setText(TimeUtils.formatClock(s))
                 binding.endInput.setText(TimeUtils.formatClock(e))
@@ -247,6 +276,7 @@ class MainActivity : ComponentActivity() {
 
         binding.repeatInput.addTextChangedListener(simpleWatcher {
             if (suppressRangeCallbacks) return@simpleWatcher
+            DownloadForegroundService.clearTerminalState()
             val raw = binding.repeatInput.text?.toString()?.trim().orEmpty()
             val num = raw.toIntOrNull()
             if (num != null && num > 500) {
@@ -270,7 +300,6 @@ class MainActivity : ComponentActivity() {
         setupRepeatStepper(binding.repeatPlusBtn, delta = +1)
         updateStepperButtonsState()
 
-        // Crisp 120fps micro-scale tactile press feedback on primary button
         binding.downloadBtn.setOnTouchListener { v, ev ->
             if (!v.isEnabled) return@setOnTouchListener false
             when (ev.actionMasked) {
@@ -286,15 +315,97 @@ class MainActivity : ComponentActivity() {
 
         binding.downloadBtn.setOnClickListener {
             if (DownloadForegroundService.state.value is JobState.Running) return@setOnClickListener
-            normalizeRangeInputs()
+            if (appMode == "single") {
+                normalizeRangeInputs()
+            } else {
+                multiItems.forEach { it.normalizeRange() }
+            }
             validateAndLaunchDownload()
         }
+    }
+
+    private fun setAppMode(newAppMode: String) {
+        if (appMode == newAppMode) return
+        DownloadForegroundService.clearTerminalState()
+        appMode = newAppMode
+        val isMulti = newAppMode == "multi"
+        animateSegmentPill(
+            indicator = binding.appModeIndicator,
+            first = binding.tabSingleBtn,
+            second = binding.tabMultiBtn,
+            secondSelected = isMulti
+        )
+
+        if (isMulti) {
+            if (multiItems.isEmpty()) {
+                val first = addMultiVideoCard(animate = false)
+                addMultiVideoCard(animate = false)
+                val existingSingleUrl = binding.urlInput.text?.toString()?.trim().orEmpty()
+                if (existingSingleUrl.isNotEmpty()) {
+                    first.setUrl(existingSingleUrl)
+                }
+            }
+            binding.singleVideoSection.visibility = View.GONE
+            showSmooth(binding.multiVideoSection)
+            binding.repeatLabel.text = getString(R.string.label_repeats_multi)
+            binding.formatLabel.text = getString(R.string.label_format_multi)
+        } else {
+            binding.multiVideoSection.visibility = View.GONE
+            showSmooth(binding.singleVideoSection)
+            binding.repeatLabel.text = getString(R.string.label_repeats)
+            binding.formatLabel.text = getString(R.string.label_format)
+        }
+        updateTotalDuration()
+    }
+
+    private fun addMultiVideoCard(animate: Boolean = false): MultiItemController {
+        val itemBinding = ItemVideoSourceBinding.inflate(
+            LayoutInflater.from(this),
+            binding.multiVideoContainer,
+            false
+        )
+        val controller = MultiItemController(itemBinding)
+        multiItems.add(controller)
+        binding.multiVideoContainer.addView(itemBinding.root)
+        refreshMultiItemLabels()
+        if (animate) showSmooth(itemBinding.root)
+        return controller
+    }
+
+    private fun removeMultiVideoCard(controller: MultiItemController) {
+        if (multiItems.size <= 2) return
+        DownloadForegroundService.clearTerminalState()
+        controller.dispose()
+        multiItems.remove(controller)
+        binding.multiVideoContainer.removeView(controller.itemBinding.root)
+        refreshMultiItemLabels()
+        updateTotalDuration()
+    }
+
+    private fun refreshMultiItemLabels() {
+        val showRemove = multiItems.size > 2
+        multiItems.forEachIndexed { idx, ctrl ->
+            ctrl.itemBinding.itemLabel.text = "Video ${idx + 1}"
+            ctrl.itemBinding.itemRemoveBtn.visibility = if (showRemove) View.VISIBLE else View.GONE
+        }
+        binding.addVideoBtn.visibility = if (multiItems.size < MAX_MULTI_VIDEOS) View.VISIBLE else View.GONE
+    }
+
+    private fun readClipboardUrl(): String? {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+        if (clipText.isNullOrBlank()) {
+            Toast.makeText(this, "Panoda link yok", Toast.LENGTH_SHORT).show()
+            return null
+        }
+        return TimeUtils.extractYoutubeUrl(clipText) ?: clipText
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupRepeatStepper(button: View, delta: Int) {
         var holdJob: Job? = null
         button.setOnTouchListener { v, ev ->
+            if (!v.isEnabled && ev.actionMasked == MotionEvent.ACTION_DOWN) return@setOnTouchListener true
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     v.animate().scaleX(0.90f).scaleY(0.90f).setDuration(65L).setInterpolator(easeOut).start()
@@ -335,6 +446,7 @@ class MainActivity : ComponentActivity() {
         binding.repeatInput.setText(str)
         binding.repeatInput.setSelection(str.length)
         suppressRangeCallbacks = false
+        DownloadForegroundService.clearTerminalState()
         updateStepperButtonsState()
         updateTotalDuration()
     }
@@ -445,6 +557,7 @@ class MainActivity : ComponentActivity() {
 
     private fun setMode(newMode: String) {
         if (mode == newMode) return
+        DownloadForegroundService.clearTerminalState()
         mode = newMode
         val isRange = newMode == "range"
         animateSegmentPill(
@@ -466,6 +579,7 @@ class MainActivity : ComponentActivity() {
 
     private fun setFormat(newFormat: String) {
         if (format == newFormat) return
+        DownloadForegroundService.clearTerminalState()
         format = newFormat
         animateSegmentPill(
             indicator = binding.formatIndicator,
@@ -504,7 +618,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun getClipSeconds(): Long? {
+    private fun getSingleClipSeconds(): Long? {
+        if (TimeUtils.extractYoutubeUrl(binding.urlInput.text?.toString().orEmpty()) == null) {
+            return null
+        }
         if (mode == "full") {
             return videoDurationSec?.takeIf { it > 0L }
         }
@@ -513,11 +630,27 @@ class MainActivity : ComponentActivity() {
         return if (e > s) e - s else null
     }
 
+    private fun getOnePassSeconds(): Long? {
+        if (appMode == "single") {
+            return getSingleClipSeconds()
+        }
+        var sum = 0L
+        var anyValid = false
+        for (item in multiItems) {
+            val sec = item.getClipSeconds()
+            if (sec != null && sec > 0L) {
+                sum += sec
+                anyValid = true
+            }
+        }
+        return if (anyValid && sum > 0L) sum else null
+    }
+
     private fun updateTotalDuration() {
-        val clip = getClipSeconds()
+        val onePass = getOnePassSeconds()
         val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
-        val formatted = if (clip != null && repeats != null && repeats >= 1) {
-            TimeUtils.formatTotalDuration(clip * repeats)
+        val formatted = if (onePass != null && repeats != null && repeats >= 1) {
+            TimeUtils.formatTotalDuration(onePass * repeats)
         } else {
             null
         }
@@ -530,15 +663,98 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun validateAndLaunchDownload() {
-        val rawInput = binding.urlInput.text?.toString().orEmpty()
-        val url = TimeUtils.extractYoutubeUrl(rawInput)
-        if (url == null) {
-            showError("Lütfen geçerli bir YouTube video linki yapıştır.")
-            binding.urlInput.requestFocus()
-            return
+    private fun collectValidatedSources(): List<VideoSourceSpec>? {
+        if (appMode == "single") {
+            val url = TimeUtils.extractYoutubeUrl(binding.urlInput.text?.toString().orEmpty())
+            if (url == null) {
+                showError("Lütfen geçerli bir YouTube video linki yapıştır.")
+                binding.urlInput.requestFocus()
+                return null
+            }
+            val isRange = mode == "range"
+            var startSec = 0L
+            var endSec = 0L
+            if (isRange) {
+                val s = TimeUtils.parseClock(binding.startInput.text?.toString())
+                val e = TimeUtils.parseClock(binding.endInput.text?.toString())
+                if (s == null || e == null) {
+                    showError("Dakika aralığını 00:00 biçiminde gir.")
+                    return null
+                }
+                if (e <= s) {
+                    showError("Bitiş süresi başlangıç süresinden büyük olmalıdır.")
+                    return null
+                }
+                val dur = videoDurationSec
+                if (dur != null && e > dur) {
+                    showError("Bitiş süresi video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
+                    return null
+                }
+                startSec = s
+                endSec = e
+            }
+            return listOf(
+                VideoSourceSpec(
+                    url = url,
+                    isRange = isRange,
+                    startSec = startSec,
+                    endSec = endSec,
+                    knownTitle = videoTitle,
+                    knownDurationSec = videoDurationSec
+                )
+            )
+        } else {
+            val specs = mutableListOf<VideoSourceSpec>()
+            for ((idx, item) in multiItems.withIndex()) {
+                val label = "Video ${idx + 1}"
+                val url = TimeUtils.extractYoutubeUrl(item.getRawUrl())
+                if (url == null) {
+                    showError("$label için geçerli bir YouTube linki yapıştır.")
+                    item.itemBinding.itemUrlInput.requestFocus()
+                    return null
+                }
+                val isRange = item.itemMode == "range"
+                var startSec = 0L
+                var endSec = 0L
+                if (isRange) {
+                    val s = TimeUtils.parseClock(item.itemBinding.itemStartInput.text?.toString())
+                    val e = TimeUtils.parseClock(item.itemBinding.itemEndInput.text?.toString())
+                    if (s == null || e == null) {
+                        showError("$label dakika aralığını 00:00 biçiminde gir.")
+                        return null
+                    }
+                    if (e <= s) {
+                        showError("$label bitiş süresi başlangıçtan büyük olmalıdır.")
+                        return null
+                    }
+                    val dur = item.durationSec
+                    if (dur != null && e > dur) {
+                        showError("$label bitiş süresi video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
+                        return null
+                    }
+                    startSec = s
+                    endSec = e
+                }
+                specs.add(
+                    VideoSourceSpec(
+                        url = url,
+                        isRange = isRange,
+                        startSec = startSec,
+                        endSec = endSec,
+                        knownTitle = item.title,
+                        knownDurationSec = item.durationSec
+                    )
+                )
+            }
+            if (specs.size < 2) {
+                showError("Birleştirme için en az 2 video ekle.")
+                return null
+            }
+            return specs
         }
+    }
 
+    private fun validateAndLaunchDownload() {
         val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull()
         if (repeats == null || repeats !in 1..500) {
             showError("Tekrar sayısı 1 ile 500 arasında olmalıdır.")
@@ -546,23 +762,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        if (mode == "range") {
-            val s = TimeUtils.parseClock(binding.startInput.text?.toString())
-            val e = TimeUtils.parseClock(binding.endInput.text?.toString())
-            if (s == null || e == null) {
-                showError("Dakika aralığını 00:00 biçiminde gir.")
-                return
-            }
-            if (e <= s) {
-                showError("Bitiş süresi başlangıç süresinden büyük olmalıdır.")
-                return
-            }
-            val dur = videoDurationSec
-            if (dur != null && e > dur) {
-                showError("Bitiş süresi video süresini (${TimeUtils.formatClock(dur)}) aşamaz.")
-                return
-            }
-        }
+        if (collectValidatedSources() == null) return
 
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             val granted = ContextCompat.checkSelfPermission(
@@ -579,22 +779,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startDownloadPipeline() {
-        val url = TimeUtils.extractYoutubeUrl(binding.urlInput.text?.toString()) ?: return
+        val sources = collectValidatedSources() ?: return
         val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1
-        val isRange = mode == "range"
-        val startSec = if (isRange) (TimeUtils.parseClock(binding.startInput.text?.toString()) ?: 0L) else 0L
-        val endSec = if (isRange) (TimeUtils.parseClock(binding.endInput.text?.toString()) ?: 0L) else 0L
 
         val serviceIntent = Intent(this, DownloadForegroundService::class.java).apply {
             action = DownloadForegroundService.ACTION_START
-            putExtra(DownloadForegroundService.EXTRA_URL, url)
-            putExtra(DownloadForegroundService.EXTRA_IS_RANGE, isRange)
-            putExtra(DownloadForegroundService.EXTRA_START_SEC, startSec)
-            putExtra(DownloadForegroundService.EXTRA_END_SEC, endSec)
+            putExtra(DownloadForegroundService.EXTRA_URLS, sources.map { it.url }.toTypedArray())
+            putExtra(DownloadForegroundService.EXTRA_IS_RANGES, sources.map { it.isRange }.toBooleanArray())
+            putExtra(DownloadForegroundService.EXTRA_STARTS, sources.map { it.startSec }.toLongArray())
+            putExtra(DownloadForegroundService.EXTRA_ENDS, sources.map { it.endSec }.toLongArray())
+            putExtra(DownloadForegroundService.EXTRA_TITLES, sources.map { it.knownTitle ?: "" }.toTypedArray())
+            putExtra(DownloadForegroundService.EXTRA_DURATIONS, sources.map { it.knownDurationSec ?: -1L }.toLongArray())
             putExtra(DownloadForegroundService.EXTRA_REPEATS, repeats)
             putExtra(DownloadForegroundService.EXTRA_FORMAT, format)
-            putExtra(DownloadForegroundService.EXTRA_TITLE, videoTitle)
-            putExtra(DownloadForegroundService.EXTRA_DURATION_SEC, videoDurationSec ?: -1L)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
     }
@@ -643,7 +840,7 @@ class MainActivity : ComponentActivity() {
                 binding.downloadBtn.isEnabled = true
                 binding.downloadBtn.alpha = 1f
                 binding.downloadSpinner.visibility = View.GONE
-                binding.downloadLabel.text = getString(R.string.btn_download)
+                binding.downloadLabel.text = getString(R.string.btn_downloaded)
 
                 binding.statusRow.visibility = View.VISIBLE
                 binding.statusText.visibility = View.VISIBLE
@@ -687,5 +884,232 @@ class MainActivity : ComponentActivity() {
         } catch (_: Throwable) {
             Toast.makeText(this, "Dosya İndirilenler / Kuran Tekrar klasöründe", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private inner class MultiItemController(val itemBinding: ItemVideoSourceBinding) {
+        var itemMode: String = "full"
+            private set
+        var title: String? = null
+        var durationSec: Long? = null
+        private var lastUrl: String? = null
+        private var itemFetchJob: Job? = null
+        private var suppress = false
+
+        init {
+            itemBinding.itemModeSegment.addOnLayoutChangeListener { container, _, _, _, _, _, _, _, _ ->
+                val innerW = (container.width - container.paddingLeft - container.paddingRight) / 2
+                if (innerW > 0 && itemBinding.itemModeIndicator.layoutParams.width != innerW) {
+                    itemBinding.itemModeIndicator.layoutParams =
+                        itemBinding.itemModeIndicator.layoutParams.apply { width = innerW }
+                    itemBinding.itemModeIndicator.translationX =
+                        if (itemMode == "range") innerW.toFloat() else 0f
+                }
+            }
+
+            itemBinding.itemRemoveBtn.setOnClickListener {
+                removeMultiVideoCard(this)
+            }
+
+            itemBinding.itemPasteBtn.setOnClickListener {
+                val clip = readClipboardUrl() ?: return@setOnClickListener
+                setUrl(clip)
+                DownloadForegroundService.clearTerminalState()
+            }
+
+            itemBinding.itemUrlInput.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    DownloadForegroundService.clearTerminalState()
+                    val extracted = TimeUtils.extractYoutubeUrl(s?.toString().orEmpty())
+                    if (extracted != null) {
+                        scheduleItemFetch(extracted)
+                    } else {
+                        itemFetchJob?.cancel()
+                        lastUrl = null
+                        title = null
+                        durationSec = null
+                        hideSmooth(itemBinding.itemMetaRow)
+                        itemBinding.itemRangeSlider.visibility = View.GONE
+                        updateTotalDuration()
+                    }
+                }
+            })
+
+            itemBinding.itemModeFullBtn.setOnClickListener { switchItemMode("full") }
+            itemBinding.itemModeRangeBtn.setOnClickListener { switchItemMode("range") }
+
+            itemBinding.itemStartInput.addTextChangedListener(simpleWatcher {
+                if (suppress) return@simpleWatcher
+                DownloadForegroundService.clearTerminalState()
+                val s = TimeUtils.parseClock(itemBinding.itemStartInput.text?.toString())
+                val dur = durationSec
+                if (s != null && dur != null && dur > 1L) {
+                    val maxStart = (dur - 1L).coerceAtLeast(0L)
+                    val clampedStart = s.coerceIn(0L, maxStart)
+                    if (s > maxStart) {
+                        suppress = true
+                        val f = TimeUtils.formatClock(clampedStart)
+                        itemBinding.itemStartInput.setText(f)
+                        itemBinding.itemStartInput.setSelection(f.length)
+                        suppress = false
+                    }
+                    val curEnd = itemBinding.itemRangeSlider.getEndSec().coerceIn(clampedStart + 1L, dur)
+                    suppress = true
+                    itemBinding.itemRangeSlider.setRange(clampedStart, curEnd)
+                    val parsedEnd = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString())
+                    if (parsedEnd != null && parsedEnd <= clampedStart) {
+                        itemBinding.itemEndInput.setText(TimeUtils.formatClock(curEnd))
+                    }
+                    suppress = false
+                }
+                updateTotalDuration()
+            })
+
+            itemBinding.itemEndInput.addTextChangedListener(simpleWatcher {
+                if (suppress) return@simpleWatcher
+                DownloadForegroundService.clearTerminalState()
+                val e = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString())
+                val dur = durationSec
+                if (e != null && dur != null && dur > 1L) {
+                    val clampedEnd = e.coerceIn(1L, dur)
+                    if (e > dur) {
+                        suppress = true
+                        val f = TimeUtils.formatClock(clampedEnd)
+                        itemBinding.itemEndInput.setText(f)
+                        itemBinding.itemEndInput.setSelection(f.length)
+                        suppress = false
+                    }
+                    val curStart = itemBinding.itemRangeSlider.getStartSec().coerceAtMost((clampedEnd - 1L).coerceAtLeast(0L))
+                    suppress = true
+                    itemBinding.itemRangeSlider.setRange(curStart, clampedEnd)
+                    suppress = false
+                }
+                updateTotalDuration()
+            })
+
+            val blurNorm = View.OnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus) normalizeRange()
+            }
+            itemBinding.itemStartInput.onFocusChangeListener = blurNorm
+            itemBinding.itemEndInput.onFocusChangeListener = blurNorm
+
+            itemBinding.itemRangeSlider.onRangeChanged = { s, e, fromUser ->
+                if (fromUser && !suppress) {
+                    DownloadForegroundService.clearTerminalState()
+                    suppress = true
+                    itemBinding.itemStartInput.setText(TimeUtils.formatClock(s))
+                    itemBinding.itemEndInput.setText(TimeUtils.formatClock(e))
+                    suppress = false
+                    updateTotalDuration()
+                }
+            }
+        }
+
+        fun getRawUrl(): String = itemBinding.itemUrlInput.text?.toString()?.trim().orEmpty()
+
+        fun setUrl(url: String) {
+            itemBinding.itemUrlInput.setText(url)
+            itemBinding.itemUrlInput.setSelection(url.length)
+            TimeUtils.extractYoutubeUrl(url)?.let { scheduleItemFetch(it) }
+        }
+
+        fun getClipSeconds(): Long? {
+            if (TimeUtils.extractYoutubeUrl(getRawUrl()) == null) return null
+            if (itemMode == "full") return durationSec?.takeIf { it > 0L }
+            val s = TimeUtils.parseClock(itemBinding.itemStartInput.text?.toString()) ?: return null
+            val e = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString()) ?: return null
+            return if (e > s) e - s else null
+        }
+
+        fun normalizeRange() {
+            val dur = durationSec ?: return
+            if (dur <= 1L) return
+            val s = TimeUtils.parseClock(itemBinding.itemStartInput.text?.toString())
+            val e = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString())
+            val (cs, ce) = TimeUtils.clampRange(s, e, dur)
+            suppress = true
+            itemBinding.itemStartInput.setText(TimeUtils.formatClock(cs))
+            itemBinding.itemEndInput.setText(TimeUtils.formatClock(ce))
+            itemBinding.itemRangeSlider.setRange(cs, ce)
+            suppress = false
+            updateTotalDuration()
+        }
+
+        private fun switchItemMode(newMode: String) {
+            if (itemMode == newMode) return
+            DownloadForegroundService.clearTerminalState()
+            itemMode = newMode
+            val isRange = newMode == "range"
+            animateSegmentPill(
+                indicator = itemBinding.itemModeIndicator,
+                first = itemBinding.itemModeFullBtn,
+                second = itemBinding.itemModeRangeBtn,
+                secondSelected = isRange
+            )
+            if (isRange) {
+                if (durationSec != null && itemBinding.itemRangeSlider.visibility != View.VISIBLE) {
+                    syncItemSlider(durationSec!!)
+                }
+                showSmooth(itemBinding.itemRangePanel)
+            } else {
+                hideSmooth(itemBinding.itemRangePanel)
+            }
+            updateTotalDuration()
+        }
+
+        private fun syncItemSlider(dur: Long) {
+            if (dur <= 1L) {
+                itemBinding.itemRangeSlider.visibility = View.GONE
+                return
+            }
+            suppress = true
+            itemBinding.itemRangeSlider.setDuration(dur)
+            itemBinding.itemStartInput.setText(TimeUtils.formatClock(0L))
+            itemBinding.itemEndInput.setText(TimeUtils.formatClock(dur))
+            itemBinding.itemRangeSlider.visibility = View.VISIBLE
+            suppress = false
+        }
+
+        private fun scheduleItemFetch(url: String) {
+            if (url == lastUrl) return
+            itemFetchJob?.cancel()
+            lastUrl = url
+
+            itemBinding.itemTitleText.text = "Video bilgisi alınıyor…"
+            itemBinding.itemDurationText.text = "…"
+            showSmooth(itemBinding.itemMetaRow)
+
+            itemFetchJob = lifecycleScope.launch {
+                delay(320L)
+                try {
+                    val meta = withContext(Dispatchers.IO) {
+                        MediaEngine.fetchInfo(applicationContext, url)
+                    }
+                    if (lastUrl != url) return@launch
+                    title = meta.title.ifEmpty { null }
+                    durationSec = meta.durationSec
+                    itemBinding.itemTitleText.text = meta.title.ifEmpty { "YouTube videosu" }
+                    itemBinding.itemDurationText.text = meta.durationSec?.let { TimeUtils.formatClock(it) } ?: "—"
+                    showSmooth(itemBinding.itemMetaRow)
+                    meta.durationSec?.let { syncItemSlider(it) }
+                    updateTotalDuration()
+                } catch (_: Throwable) {
+                    if (lastUrl != url) return@launch
+                    hideSmooth(itemBinding.itemMetaRow)
+                }
+            }
+        }
+
+        fun dispose() {
+            itemFetchJob?.cancel()
+            itemBinding.itemModeIndicator.animate().cancel()
+            itemBinding.itemRangePanel.animate().cancel()
+            itemBinding.itemMetaRow.animate().cancel()
+        }
+    }
+
+    companion object {
+        private const val MAX_MULTI_VIDEOS = 10
     }
 }

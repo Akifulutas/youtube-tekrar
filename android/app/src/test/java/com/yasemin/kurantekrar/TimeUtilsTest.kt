@@ -23,9 +23,13 @@ class TimeUtilsTest {
     @Test
     fun formatTotalDurationTurkish() {
         assertEquals("45 sn", TimeUtils.formatTotalDuration(45))
-        assertEquals("30 dk · 0,50 saat", TimeUtils.formatTotalDuration(1800))
+        assertEquals("1 dk", TimeUtils.formatTotalDuration(60))
+        assertEquals("30 dk", TimeUtils.formatTotalDuration(1800))
+        assertEquals("59 dk", TimeUtils.formatTotalDuration(3599))
         assertEquals("1 saat", TimeUtils.formatTotalDuration(3600))
-        assertEquals("2 saat 38 dk", TimeUtils.formatTotalDuration(1899L * 5L))
+        assertEquals("1,25 saat", TimeUtils.formatTotalDuration(4500))
+        assertEquals("1,5 saat", TimeUtils.formatTotalDuration(5400))
+        assertEquals("2,64 saat", TimeUtils.formatTotalDuration(1899L * 5L))
         assertEquals("10 saat", TimeUtils.formatTotalDuration(36000L))
     }
 

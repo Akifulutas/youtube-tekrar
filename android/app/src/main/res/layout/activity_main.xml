@@ -13,7 +13,7 @@
         android:gravity="center"
         android:orientation="vertical"
         android:paddingHorizontal="14dp"
-        android:paddingVertical="20dp">
+        android:paddingVertical="18dp">
 
         <LinearLayout
             android:id="@+id/cardContainer"
@@ -23,126 +23,20 @@
             android:elevation="2dp"
             android:orientation="vertical"
             android:paddingHorizontal="20dp"
-            android:paddingTop="24dp"
+            android:paddingTop="18dp"
             android:paddingBottom="22dp">
 
-            <!-- Başlık -->
-            <TextView
-                android:id="@+id/appTitle"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="20dp"
-                android:letterSpacing="-0.025"
-                android:lineSpacingMultiplier="1.15"
-                android:text="@string/app_name"
-                android:textColor="@color/ink"
-                android:textSize="23sp"
-                android:textStyle="bold" />
-
-            <!-- 1. YouTube Linki -->
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="8dp"
-                android:text="@string/label_link"
-                android:textColor="@color/ink_secondary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="50dp"
-                android:background="@drawable/bg_input"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="14dp"
-                android:paddingEnd="8dp">
-
-                <EditText
-                    android:id="@+id/urlInput"
-                    android:layout_width="0dp"
-                    android:layout_height="match_parent"
-                    android:layout_weight="1"
-                    android:autofillHints=""
-                    android:background="@null"
-                    android:hint="@string/hint_link"
-                    android:imeOptions="actionDone"
-                    android:inputType="textUri"
-                    android:maxLines="1"
-                    android:singleLine="true"
-                    android:textColor="@color/ink"
-                    android:textColorHint="@color/ink_muted"
-                    android:textSize="15sp" />
-
-                <TextView
-                    android:id="@+id/pasteBtn"
-                    android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:layout_marginStart="6dp"
-                    android:background="@drawable/bg_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingHorizontal="12dp"
-                    android:text="@string/btn_paste"
-                    android:textColor="@color/ink"
-                    android:textSize="12.5sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <!-- Video Başlık & Süre -->
-            <LinearLayout
-                android:id="@+id/metaRow"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:visibility="gone">
-
-                <TextView
-                    android:id="@+id/videoTitleText"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="10dp"
-                    android:layout_weight="1"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:textColor="@color/ink_secondary"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:id="@+id/videoDurationText"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_pill"
-                    android:fontFamily="monospace"
-                    android:paddingHorizontal="9dp"
-                    android:paddingVertical="3dp"
-                    android:textColor="@color/ink"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <!-- 2. Süre Seçimi (GPU kayan seçici hap) -->
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="18dp"
-                android:layout_marginBottom="8dp"
-                android:text="@string/label_duration"
-                android:textColor="@color/ink_secondary"
-                android:textSize="13sp"
-                android:textStyle="bold" />
-
+            <!-- En Üst Mod Seçici: Tek video | Daha çok video (Başlığın üstünde) -->
             <FrameLayout
-                android:id="@+id/modeSegment"
+                android:id="@+id/appModeSegment"
                 android:layout_width="match_parent"
-                android:layout_height="50dp"
+                android:layout_height="44dp"
+                android:layout_marginBottom="16dp"
                 android:background="@drawable/bg_segmented"
                 android:padding="4dp">
 
                 <View
-                    android:id="@+id/modeIndicator"
+                    android:id="@+id/appModeIndicator"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
                     android:background="@drawable/bg_seg_active"
@@ -155,7 +49,7 @@
                     android:orientation="horizontal">
 
                     <TextView
-                        android:id="@+id/modeFullBtn"
+                        android:id="@+id/tabSingleBtn"
                         android:layout_width="0dp"
                         android:layout_height="match_parent"
                         android:layout_weight="1"
@@ -163,13 +57,13 @@
                         android:focusable="true"
                         android:gravity="center"
                         android:maxLines="1"
-                        android:text="@string/mode_full"
+                        android:text="@string/tab_single"
                         android:textColor="@color/ink"
                         android:textSize="13.5sp"
                         android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/modeRangeBtn"
+                        android:id="@+id/tabMultiBtn"
                         android:layout_width="0dp"
                         android:layout_height="match_parent"
                         android:layout_weight="1"
@@ -177,111 +71,304 @@
                         android:focusable="true"
                         android:gravity="center"
                         android:maxLines="1"
-                        android:text="@string/mode_range"
+                        android:text="@string/tab_multi"
                         android:textColor="@color/ink_secondary"
                         android:textSize="13.5sp" />
                 </LinearLayout>
             </FrameLayout>
 
-            <!-- Dakika Aralığı Paneli -->
-            <LinearLayout
-                android:id="@+id/rangePanel"
+            <!-- Başlık -->
+            <TextView
+                android:id="@+id/appTitle"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
+                android:layout_marginBottom="18dp"
+                android:letterSpacing="-0.025"
+                android:lineSpacingMultiplier="1.15"
+                android:text="@string/app_name"
+                android:textColor="@color/ink"
+                android:textSize="23sp"
+                android:textStyle="bold" />
+
+            <!-- TEK VİDEO BÖLÜMÜ -->
+            <LinearLayout
+                android:id="@+id/singleVideoSection"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <!-- 1. YouTube Linki -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="8dp"
+                    android:text="@string/label_link"
+                    android:textColor="@color/ink_secondary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:background="@drawable/bg_input"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="8dp">
+
+                    <EditText
+                        android:id="@+id/urlInput"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:layout_weight="1"
+                        android:autofillHints=""
+                        android:background="@null"
+                        android:hint="@string/hint_link"
+                        android:imeOptions="actionDone"
+                        android:inputType="textUri"
+                        android:maxLines="1"
+                        android:singleLine="true"
+                        android:textColor="@color/ink"
+                        android:textColorHint="@color/ink_muted"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:id="@+id/pasteBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:background="@drawable/bg_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingHorizontal="12dp"
+                        android:text="@string/btn_paste"
+                        android:textColor="@color/ink"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <!-- Video Başlık & Süre -->
+                <LinearLayout
+                    android:id="@+id/metaRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/videoTitleText"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="10dp"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="@color/ink_secondary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/videoDurationText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_pill"
+                        android:fontFamily="monospace"
+                        android:paddingHorizontal="9dp"
+                        android:paddingVertical="3dp"
+                        android:textColor="@color/ink"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <!-- 2. Süre Seçimi (GPU kayan seçici hap) -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="18dp"
+                    android:layout_marginBottom="8dp"
+                    android:text="@string/label_duration"
+                    android:textColor="@color/ink_secondary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <FrameLayout
+                    android:id="@+id/modeSegment"
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:background="@drawable/bg_segmented"
+                    android:padding="4dp">
+
+                    <View
+                        android:id="@+id/modeIndicator"
+                        android:layout_width="0dp"
+                        android:layout_height="match_parent"
+                        android:background="@drawable/bg_seg_active"
+                        android:elevation="1dp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:elevation="2dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/modeFullBtn"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:maxLines="1"
+                            android:text="@string/mode_full"
+                            android:textColor="@color/ink"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/modeRangeBtn"
+                            android:layout_width="0dp"
+                            android:layout_height="match_parent"
+                            android:layout_weight="1"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:maxLines="1"
+                            android:text="@string/mode_range"
+                            android:textColor="@color/ink_secondary"
+                            android:textSize="13.5sp" />
+                    </LinearLayout>
+                </FrameLayout>
+
+                <!-- Dakika Aralığı Paneli -->
+                <LinearLayout
+                    android:id="@+id/rangePanel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="bottom"
+                        android:orientation="horizontal">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="4dp"
+                                android:text="@string/label_start"
+                                android:textColor="@color/ink_muted"
+                                android:textSize="12sp" />
+
+                            <EditText
+                                android:id="@+id/startInput"
+                                android:layout_width="match_parent"
+                                android:layout_height="44dp"
+                                android:autofillHints=""
+                                android:background="@drawable/bg_input"
+                                android:fontFamily="monospace"
+                                android:gravity="center"
+                                android:hint="00:00"
+                                android:inputType="text"
+                                android:maxLines="1"
+                                android:singleLine="true"
+                                android:text="00:00"
+                                android:textColor="@color/ink"
+                                android:textColorHint="@color/ink_muted"
+                                android:textSize="15sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="44dp"
+                            android:gravity="center"
+                            android:paddingHorizontal="10dp"
+                            android:text="–"
+                            android:textColor="@color/ink_muted"
+                            android:textSize="16sp" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginBottom="4dp"
+                                android:text="@string/label_end"
+                                android:textColor="@color/ink_muted"
+                                android:textSize="12sp" />
+
+                            <EditText
+                                android:id="@+id/endInput"
+                                android:layout_width="match_parent"
+                                android:layout_height="44dp"
+                                android:autofillHints=""
+                                android:background="@drawable/bg_input"
+                                android:fontFamily="monospace"
+                                android:gravity="center"
+                                android:hint="05:00"
+                                android:inputType="text"
+                                android:maxLines="1"
+                                android:singleLine="true"
+                                android:textColor="@color/ink"
+                                android:textColorHint="@color/ink_muted"
+                                android:textSize="15sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <com.yasemin.kurantekrar.DualRangeSliderView
+                        android:id="@+id/rangeSlider"
+                        android:layout_width="match_parent"
+                        android:layout_height="40dp"
+                        android:layout_marginTop="4dp"
+                        android:visibility="gone" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- DAHA ÇOK VİDEO BÖLÜMÜ (A + B + C + D...) -->
+            <LinearLayout
+                android:id="@+id/multiVideoSection"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
                 android:orientation="vertical"
                 android:visibility="gone">
 
                 <LinearLayout
+                    android:id="@+id/multiVideoContainer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:gravity="bottom"
-                    android:orientation="horizontal">
+                    android:orientation="vertical" />
 
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginBottom="4dp"
-                            android:text="@string/label_start"
-                            android:textColor="@color/ink_muted"
-                            android:textSize="12sp" />
-
-                        <EditText
-                            android:id="@+id/startInput"
-                            android:layout_width="match_parent"
-                            android:layout_height="44dp"
-                            android:autofillHints=""
-                            android:background="@drawable/bg_input"
-                            android:fontFamily="monospace"
-                            android:gravity="center"
-                            android:hint="00:00"
-                            android:inputType="text"
-                            android:maxLines="1"
-                            android:singleLine="true"
-                            android:text="00:00"
-                            android:textColor="@color/ink"
-                            android:textColorHint="@color/ink_muted"
-                            android:textSize="15sp" />
-                    </LinearLayout>
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="44dp"
-                        android:gravity="center"
-                        android:paddingHorizontal="10dp"
-                        android:text="–"
-                        android:textColor="@color/ink_muted"
-                        android:textSize="16sp" />
-
-                    <LinearLayout
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginBottom="4dp"
-                            android:text="@string/label_end"
-                            android:textColor="@color/ink_muted"
-                            android:textSize="12sp" />
-
-                        <EditText
-                            android:id="@+id/endInput"
-                            android:layout_width="match_parent"
-                            android:layout_height="44dp"
-                            android:autofillHints=""
-                            android:background="@drawable/bg_input"
-                            android:fontFamily="monospace"
-                            android:gravity="center"
-                            android:hint="05:00"
-                            android:inputType="text"
-                            android:maxLines="1"
-                            android:singleLine="true"
-                            android:text="01:00"
-                            android:textColor="@color/ink"
-                            android:textColorHint="@color/ink_muted"
-                            android:textSize="15sp" />
-                    </LinearLayout>
-                </LinearLayout>
-
-                <com.yasemin.kurantekrar.DualRangeSliderView
-                    android:id="@+id/rangeSlider"
+                <TextView
+                    android:id="@+id/addVideoBtn"
                     android:layout_width="match_parent"
-                    android:layout_height="40dp"
-                    android:layout_marginTop="4dp"
-                    android:visibility="gone" />
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_add_btn"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:text="@string/btn_add_video"
+                    android:textColor="@color/ink"
+                    android:textSize="13.5sp"
+                    android:textStyle="bold" />
             </LinearLayout>
 
-            <!-- 3. Kaç Tekrar + Sağda Otomatik Toplam Süre -->
+            <!-- Kaç Tekrar + Sağda Otomatik Toplam Süre -->
             <TextView
+                android:id="@+id/repeatLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"
@@ -373,8 +460,9 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
-            <!-- 4. Format Seçimi (GPU kayan seçici hap) -->
+            <!-- Format Seçimi (GPU kayan seçici hap) -->
             <TextView
+                android:id="@+id/formatLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"

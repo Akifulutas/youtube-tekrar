@@ -62,14 +62,27 @@ class DownloadForegroundService : Service() {
                 if (activeJob?.isActive == true) {
                     return START_NOT_STICKY
                 }
-                val url = intent.getStringExtra(EXTRA_URL) ?: return START_NOT_STICKY
-                val isRange = intent.getBooleanExtra(EXTRA_IS_RANGE, false)
-                val startSec = intent.getLongExtra(EXTRA_START_SEC, 0L)
-                val endSec = intent.getLongExtra(EXTRA_END_SEC, 0L)
+                val urls = intent.getStringArrayExtra(EXTRA_URLS) ?: return START_NOT_STICKY
+                if (urls.isEmpty()) return START_NOT_STICKY
+                val isRanges = intent.getBooleanArrayExtra(EXTRA_IS_RANGES) ?: BooleanArray(urls.size)
+                val starts = intent.getLongArrayExtra(EXTRA_STARTS) ?: LongArray(urls.size)
+                val ends = intent.getLongArrayExtra(EXTRA_ENDS) ?: LongArray(urls.size)
+                val titles = intent.getStringArrayExtra(EXTRA_TITLES) ?: Array(urls.size) { "" }
+                val durations = intent.getLongArrayExtra(EXTRA_DURATIONS) ?: LongArray(urls.size) { -1L }
+
+                val sources = urls.indices.map { i ->
+                    VideoSourceSpec(
+                        url = urls[i],
+                        isRange = isRanges.getOrElse(i) { false },
+                        startSec = starts.getOrElse(i) { 0L },
+                        endSec = ends.getOrElse(i) { 0L },
+                        knownTitle = titles.getOrNull(i)?.ifBlank { null },
+                        knownDurationSec = durations.getOrElse(i) { -1L }.takeIf { it > 0L }
+                    )
+                }
+
                 val repeats = intent.getIntExtra(EXTRA_REPEATS, 1)
                 val format = intent.getStringExtra(EXTRA_FORMAT) ?: "mp3"
-                val title = intent.getStringExtra(EXTRA_TITLE)
-                val durationSec = intent.getLongExtra(EXTRA_DURATION_SEC, -1L).takeIf { it > 0L }
 
                 startForegroundCompat(buildNotification("Hazırlanıyor…", -1))
                 acquireWakeLock()
@@ -77,16 +90,11 @@ class DownloadForegroundService : Service() {
 
                 activeJob = serviceScope.launch {
                     try {
-                        val result = MediaEngine.downloadAndRepeat(
+                        val result = MediaEngine.downloadMergeAndRepeat(
                             context = applicationContext,
-                            url = url,
-                            isRange = isRange,
-                            startSec = startSec,
-                            endSec = endSec,
+                            sources = sources,
                             repeats = repeats,
                             format = format,
-                            knownTitle = title,
-                            knownDurationSec = durationSec,
                             onProgress = { text, pct ->
                                 _state.value = JobState.Running(text, pct)
                                 updateNotification(text, pct)
@@ -126,7 +134,7 @@ class DownloadForegroundService : Service() {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KuranTekrar::DownloadWakeLock")
                 .apply {
                     setReferenceCounted(false)
-                    acquire(120L * 60L * 1000L) // max 2 hours safety cap
+                    acquire(120L * 60L * 1000L)
                 }
         } catch (_: Throwable) {
         }
@@ -213,14 +221,14 @@ class DownloadForegroundService : Service() {
         const val ACTION_START = "com.yasemin.kurantekrar.ACTION_START"
         const val ACTION_CANCEL = "com.yasemin.kurantekrar.ACTION_CANCEL"
 
-        const val EXTRA_URL = "extra_url"
-        const val EXTRA_IS_RANGE = "extra_is_range"
-        const val EXTRA_START_SEC = "extra_start_sec"
-        const val EXTRA_END_SEC = "extra_end_sec"
+        const val EXTRA_URLS = "extra_urls"
+        const val EXTRA_IS_RANGES = "extra_is_ranges"
+        const val EXTRA_STARTS = "extra_starts"
+        const val EXTRA_ENDS = "extra_ends"
+        const val EXTRA_TITLES = "extra_titles"
+        const val EXTRA_DURATIONS = "extra_durations"
         const val EXTRA_REPEATS = "extra_repeats"
         const val EXTRA_FORMAT = "extra_format"
-        const val EXTRA_TITLE = "extra_title"
-        const val EXTRA_DURATION_SEC = "extra_duration_sec"
 
         private val _state = MutableStateFlow<JobState>(JobState.Idle)
         val state: StateFlow<JobState> = _state

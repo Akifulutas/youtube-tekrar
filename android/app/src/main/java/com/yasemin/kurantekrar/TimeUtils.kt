@@ -70,22 +70,19 @@ object TimeUtils {
 
     fun formatTotalDuration(totalSeconds: Long): String? {
         if (totalSeconds <= 0L) return null
-        val h = totalSeconds / 3600L
-        val m = (totalSeconds % 3600L) / 60L
-        val s = totalSeconds % 60L
-
         if (totalSeconds < 60L) {
-            return "$s sn"
+            return "$totalSeconds sn"
         }
-        if (h == 0L) {
-            val hoursFloat = totalSeconds.toDouble() / 3600.0
-            val hrStr = String.format(Locale.US, "%.2f", hoursFloat).replace('.', ',')
-            return "$m dk · $hrStr saat"
+        if (totalSeconds < 3600L) {
+            val m = totalSeconds / 60L
+            return "$m dk"
         }
-        if (m == 0L) {
-            return "$h saat"
-        }
-        return "$h saat $m dk"
+        val hoursFloat = totalSeconds.toDouble() / 3600.0
+        val hrStr = String.format(Locale.US, "%.2f", hoursFloat)
+            .trimEnd('0')
+            .trimEnd('.')
+            .replace('.', ',')
+        return "$hrStr saat"
     }
 
     fun formatSize(bytes: Long): String {

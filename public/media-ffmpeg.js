@@ -243,5 +243,190 @@
     }
   }
 
-  window.MediaFfmpeg = { processWithFfmpeg };
+  async function processMultipleWithFfmpeg(items, options = {}) {
+    const {
+      repeats = 1,
+      format = 'mp3',
+      onStage = null,
+      onProgress = null,
+    } = options;
+
+    if (!Array.isArray(items) || items.length < 2) {
+      throw new Error('Birleştirme için en az 2 dosya seç.');
+    }
+
+    const ff = await getFFmpeg(onStage);
+    const totalOnePass = items.reduce((acc, it) => {
+      const d = it.mode === 'range' && it.endSec > it.startSec ? (it.endSec - it.startSec) : (it.durationSec || 0);
+      return acc + d;
+    }, 0);
+
+    const isVeryLong = totalOnePass > 3600;
+    const bitrate = isVeryLong ? '64k' : (totalOnePass > 900 ? '96k' : '128k');
+    const channels = isVeryLong ? '1' : '2';
+
+    const logLines = [];
+    const onLog = ({ message }) => {
+      if (message) {
+        logLines.push(message);
+        if (logLines.length > 40) logLines.shift();
+      }
+    };
+    let activeIdx = 0;
+    const onProg = ({ progress }) => {
+      if (onProgress && Number.isFinite(progress)) {
+        const overall = ((activeIdx + Math.max(0, Math.min(1, progress))) / items.length) * 95;
+        onProgress(Math.min(95, Math.round(overall)));
+      }
+    };
+
+    ff.on('log', onLog);
+    ff.on('progress', onProg);
+
+    const clipBlobs = [];
+    const mountDir = '/in';
+    const extOut = format === 'mp3' ? 'mp3' : 'mp4';
+
+    try {
+      for (let i = 0; i < items.length; i++) {
+        activeIdx = i;
+        const item = items[i];
+        const file = item.file;
+        const ext = getSafeExt(file.name);
+        const inName = `in_${i}.${ext}`;
+        const outName = `clip_${i}.${extOut}`;
+        let inputPath = `${mountDir}/${inName}`;
+        let mounted = false;
+
+        if (onStage) onStage(`Video ${i + 1}/${items.length} hazırlanıyor…`);
+
+        try {
+          try { await ff.createDir(mountDir); } catch { /* exists */ }
+          try { await ff.unmount(mountDir); } catch { /* not mounted */ }
+          await ff.mount('WORKERFS', { blobs: [{ name: inName, data: file }] }, mountDir);
+          mounted = true;
+        } catch {
+          inputPath = `/${inName}`;
+          await ff.writeFile(inputPath, new Uint8Array(await file.arrayBuffer()));
+        }
+
+        const isRange = item.mode === 'range' && Number.isFinite(item.endSec) && item.endSec > item.startSec;
+        const args = ['-hide_banner', '-loglevel', 'error', '-y'];
+        if (isRange) args.push('-ss', String(item.startSec));
+        args.push('-i', inputPath);
+        if (isRange) args.push('-t', String(item.endSec - item.startSec));
+
+        if (format === 'mp3') {
+          args.push('-vn', '-c:a', 'libmp3lame', '-compression_level', '7', '-b:a', bitrate, '-ar', '44100', '-ac', channels, outName);
+        } else {
+          args.push(
+            '-map', '0:v:0',
+            '-map', '0:a:0?',
+            '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p',
+            '-video_track_timescale', '90000',
+            '-c:v', 'libx264',
+            '-preset', 'ultrafast',
+            '-crf', '23',
+            '-c:a', 'aac',
+            '-b:a', '128k',
+            '-ar', '44100',
+            '-ac', '2',
+            '-movflags', '+faststart',
+            outName
+          );
+        }
+
+        const rc = await ff.exec(args);
+        if (mounted) {
+          try { await ff.unmount(mountDir); } catch { /* ignore */ }
+        } else {
+          await safeUnlink(ff, inputPath);
+        }
+
+        if (rc !== 0) {
+          await safeUnlink(ff, outName);
+          const joined = logLines.join(' ').toLowerCase();
+          if (format === 'mp4' && (joined.includes('matches no streams') || joined.includes('does not contain any stream'))) {
+            throw new Error(`Video ${i + 1} yalnızca ses içeriyor. MP3 formatını seç.`);
+          }
+          throw new Error(`Video ${i + 1} işlenemedi.`);
+        }
+
+        const bytes = await ff.readFile(outName);
+        await safeUnlink(ff, outName);
+        clipBlobs.push(new Blob([bytes], { type: format === 'mp3' ? 'audio/mpeg' : 'video/mp4' }));
+      }
+
+      if (onStage) onStage('Birleştiriliyor…');
+
+      if (format === 'mp3' && window.MediaMp3) {
+        // Strip headers from each normalized CBR MP3 clip and zero-copy repeat N times
+        const cleanSlices = [];
+        for (const cb of clipBlobs) {
+          const single = await window.MediaMp3.processMp3(cb, { mode: 'full', repeats: 1 });
+          cleanSlices.push(single);
+        }
+        const parts = [];
+        for (let r = 0; r < repeats; r++) {
+          for (const s of cleanSlices) parts.push(s);
+        }
+        if (onProgress) onProgress(100);
+        return new Blob(parts, { type: 'audio/mpeg' });
+      }
+
+      // Merge 1x combined MP4 cleanly inside FFmpeg, then zero-copy repeat N times via MediaMp4
+      for (let i = 0; i < clipBlobs.length; i++) {
+        await ff.writeFile(`m_${i}.${extOut}`, new Uint8Array(await clipBlobs[i].arrayBuffer()));
+      }
+      const listTxt = clipBlobs.map((_, i) => `file 'm_${i}.${extOut}'`).join('\n') + '\n';
+      await ff.writeFile('merge_list.txt', new TextEncoder().encode(listTxt));
+      const mergedName = `merged.${extOut}`;
+      const mArgs = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', 'merge_list.txt', '-c', 'copy'];
+      if (format === 'mp4') mArgs.push('-movflags', '+faststart');
+      mArgs.push(mergedName);
+
+      const mrc = await ff.exec(mArgs);
+      for (let i = 0; i < clipBlobs.length; i++) await safeUnlink(ff, `m_${i}.${extOut}`);
+      await safeUnlink(ff, 'merge_list.txt');
+      if (mrc !== 0) throw new Error('Videolar birleştirilemedi.');
+
+      const mergedBytes = await ff.readFile(mergedName);
+      await safeUnlink(ff, mergedName);
+      const mergedBlob = new Blob([mergedBytes], { type: format === 'mp3' ? 'audio/mpeg' : 'video/mp4' });
+
+      if (repeats <= 1) {
+        if (onProgress) onProgress(100);
+        return mergedBlob;
+      }
+
+      if (format === 'mp4' && window.MediaMp4) {
+        const looped = await window.MediaMp4.processMp4(mergedBlob, { mode: 'full', repeats });
+        if (looped) {
+          if (onProgress) onProgress(100);
+          return looped;
+        }
+      }
+
+      await ff.writeFile(mergedName, new Uint8Array(await mergedBlob.arrayBuffer()));
+      const repTxt = Array.from({ length: repeats }, () => `file '${mergedName}'`).join('\n') + '\n';
+      await ff.writeFile('rep_list.txt', new TextEncoder().encode(repTxt));
+      const finalName = `final.${extOut}`;
+      const rArgs = ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', 'rep_list.txt', '-c', 'copy'];
+      if (format === 'mp4') rArgs.push('-movflags', '+faststart');
+      rArgs.push(finalName);
+      const rrc = await ff.exec(rArgs);
+      await safeUnlink(ff, mergedName);
+      await safeUnlink(ff, 'rep_list.txt');
+      if (rrc !== 0) throw new Error('Tekrar birleştirme başarısız oldu.');
+      const finalBytes = await ff.readFile(finalName);
+      await safeUnlink(ff, finalName);
+      if (onProgress) onProgress(100);
+      return new Blob([finalBytes], { type: format === 'mp3' ? 'audio/mpeg' : 'video/mp4' });
+    } finally {
+      ff.off('log', onLog);
+      ff.off('progress', onProg);
+    }
+  }
+
+  window.MediaFfmpeg = { processWithFfmpeg, processMultipleWithFfmpeg };
 })();
