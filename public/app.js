@@ -1,9 +1,6 @@
 'use strict';
 
 (() => {
-  const MAX_UPLOAD_BYTES = 180 * 1024 * 1024;
-  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB chunks (rock-solid on iOS/Safari & mobile networks)
-
   const form = document.getElementById('loop-form');
   const dropzone = document.getElementById('file-dropzone');
   const fileInput = document.getElementById('file-input');
@@ -42,6 +39,8 @@
     duration: null,
     hasVideo: true,
     busy: false,
+    lastBlobUrl: null,
+    revokeTimer: null,
   };
 
   function formatClock(totalSeconds) {
@@ -99,10 +98,35 @@
 
   function formatSize(bytes) {
     if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+    if (bytes < 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} MB`;
+    }
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace('.', ',')} GB`;
   }
 
-  function setStatus(msg) {
+  function sanitizeFilename(origName, repeats, ext) {
+    const raw = String(origName || 'kuran');
+    const dot = raw.lastIndexOf('.');
+    const stem = dot > 0 ? raw.slice(0, dot) : raw;
+    const base = stem
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\w\s-]/g, '')
+      .trim()
+      .replace(/\s+/g, '-')
+      .slice(0, 60) || 'kuran';
+    const suffix = repeats > 1 ? `-${repeats}x` : '';
+    return `${base}${suffix}.${ext}`;
+  }
+
+  function clearStatus() {
+    statusMsg.hidden = true;
+    statusMsg.classList.remove('is-ready');
+    statusMsg.textContent = '';
+  }
+
+  function setError(msg) {
+    statusMsg.classList.remove('is-ready');
     if (!msg) {
       statusMsg.hidden = true;
       statusMsg.textContent = '';
@@ -112,11 +136,61 @@
     }
   }
 
+  function setReadyFallback(url, filename, sizeBytes) {
+    statusMsg.classList.add('is-ready');
+    statusMsg.hidden = false;
+    statusMsg.textContent = '';
+
+    const prefix = document.createTextNode(`Hazır (${formatSize(sizeBytes)}) · `);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.className = 'status-link';
+    link.textContent = 'İndirme başlamadıysa tıkla';
+    statusMsg.appendChild(prefix);
+    statusMsg.appendChild(link);
+  }
+
   function setBusy(busy, label = 'İndir') {
     state.busy = busy;
     downloadBtn.disabled = busy;
     downloadSpinner.hidden = !busy;
     downloadLabel.textContent = label;
+  }
+
+  function revokeOldBlobUrl() {
+    if (state.revokeTimer) {
+      clearTimeout(state.revokeTimer);
+      state.revokeTimer = null;
+    }
+    if (state.lastBlobUrl) {
+      URL.revokeObjectURL(state.lastBlobUrl);
+      state.lastBlobUrl = null;
+    }
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    revokeOldBlobUrl();
+    const url = URL.createObjectURL(blob);
+    state.lastBlobUrl = url;
+
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+
+    // Keep URL alive long enough for Safari/iOS to stream large files to disk
+    state.revokeTimer = setTimeout(() => {
+      if (state.lastBlobUrl === url) {
+        URL.revokeObjectURL(url);
+        state.lastBlobUrl = null;
+      }
+    }, 5 * 60 * 1000);
+
+    return url;
   }
 
   function getClipSeconds() {
@@ -200,56 +274,6 @@
     formatMp4Btn.setAttribute('aria-checked', String(!isMp3));
   }
 
-  function readBlobAsArrayBuffer(blob) {
-    if (typeof blob.arrayBuffer === 'function') {
-      return blob.arrayBuffer().catch(() => new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error('Dosya okunamadı.'));
-        reader.readAsArrayBuffer(blob);
-      }));
-    }
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error('Dosya okunamadı.'));
-      reader.readAsArrayBuffer(blob);
-    });
-  }
-
-  function sendChunkWithRetry(jobId, arrayBuffer, maxRetries = 2) {
-    const attempt = (n) => new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', `/api/upload/chunk/${encodeURIComponent(jobId)}`, true);
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-      xhr.timeout = 90000;
-      xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          resolve();
-        } else {
-          let msg = 'Dosya yüklenemedi.';
-          try {
-            const parsed = JSON.parse(xhr.responseText);
-            if (parsed && parsed.error) msg = parsed.error;
-          } catch {
-            // ignore
-          }
-          reject(new Error(msg));
-        }
-      };
-      xhr.onerror = () => reject(new Error('Bağlantı kesildi. Lütfen tekrar dene.'));
-      xhr.ontimeout = () => reject(new Error('Yükleme zaman aşımına uğradı. Lütfen tekrar dene.'));
-      xhr.send(new Uint8Array(arrayBuffer));
-    }).catch((err) => {
-      if (n < maxRetries) {
-        return new Promise((r) => setTimeout(r, 700)).then(() => attempt(n + 1));
-      }
-      throw err;
-    });
-
-    return attempt(0);
-  }
-
   function probeLocalMedia(file) {
     return new Promise((resolve) => {
       const objectUrl = URL.createObjectURL(file);
@@ -283,15 +307,11 @@
   }
 
   async function selectFile(file) {
-    setStatus('');
+    clearStatus();
     if (!file) return;
 
     if (file.size <= 0) {
-      setStatus('Seçilen dosya boş.');
-      return;
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setStatus(`Dosya en fazla ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB olabilir.`);
+      setError('Seçilen dosya boş.');
       return;
     }
 
@@ -419,101 +439,102 @@
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (state.busy) return;
-    setStatus('');
+    clearStatus();
 
     if (!state.file) {
-      setStatus('Önce 2. adımdan bir ses veya video dosyası seç.');
+      setError('Önce 2. adımdan bir ses veya video dosyası seç.');
       dropzone.focus();
       return;
     }
 
     const repeats = parseInt(repeatInput.value, 10);
     if (!Number.isInteger(repeats) || repeats < 1 || repeats > 500) {
-      setStatus('Tekrar sayısı 1 ile 500 arasında olmalıdır.');
+      setError('Tekrar sayısı 1 ile 500 arasında olmalıdır.');
       repeatInput.focus();
       return;
     }
 
-    const payload = {
-      mode: state.mode,
-      repeats,
-      format: state.format,
-    };
-
+    let startSec = 0;
+    let endSec = null;
     if (state.mode === 'range') {
-      const startSec = parseClock(startInput.value);
-      const endSec = parseClock(endInput.value);
+      startSec = parseClock(startInput.value);
+      endSec = parseClock(endInput.value);
       if (startSec === null || endSec === null) {
-        setStatus('Dakika aralığını 00:00 biçiminde gir.');
+        setError('Dakika aralığını 00:00 biçiminde gir.');
         return;
       }
       if (endSec <= startSec) {
-        setStatus('Bitiş süresi başlangıç süresinden büyük olmalıdır.');
+        setError('Bitiş süresi başlangıç süresinden büyük olmalıdır.');
         return;
       }
       if (state.duration && endSec > state.duration) {
-        setStatus(`Bitiş süresi dosya süresini (${formatClock(state.duration)}) aşamaz.`);
+        setError(`Bitiş süresi dosya süresini (${formatClock(state.duration)}) aşamaz.`);
         return;
       }
-      payload.start = startSec;
-      payload.end = endSec;
     }
 
-    setBusy(true, 'Yükleniyor…');
+    setBusy(true, 'Hazırlanıyor…');
 
     try {
-      const initRes = await fetch('/api/upload/init', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: state.file.name,
-          size: state.file.size,
-          mimeType: state.file.type || '',
-        }),
-      });
-      const initData = await initRes.json().catch(() => ({}));
-      if (!initRes.ok) {
-        throw new Error(initData.error || 'Yükleme başlatılamadı.');
+      const file = state.file;
+      let outBlob = null;
+
+      // Fast path 1: Pure-JS Zero-Copy MP3 (instant, 0 network upload, handles 10+ hour files)
+      if (state.format === 'mp3' && window.MediaMp3 && (await window.MediaMp3.canHandleMp3(file))) {
+        outBlob = await window.MediaMp3.processMp3(file, {
+          mode: state.mode,
+          startSec,
+          endSec,
+          repeats,
+          onProgress: (pct) => {
+            if (pct > 0 && pct < 100) setBusy(true, `Hazırlanıyor %${pct}…`);
+          },
+        });
       }
 
-      const { jobId } = initData;
-
-      const totalSize = state.file.size;
-      let offset = 0;
-      while (offset < totalSize) {
-        const end = Math.min(offset + CHUNK_SIZE, totalSize);
-        const slice = state.file.slice(offset, end);
-        const buf = await readBlobAsArrayBuffer(slice);
-        await sendChunkWithRetry(jobId, buf);
-        offset = end;
-        const pct = Math.min(100, Math.round((offset / totalSize) * 100));
-        setBusy(true, `Yükleniyor %${pct}…`);
+      // Fast path 2: Pure-JS Zero-Copy MP4 (instant, 0 network upload, handles 10+ hour videos)
+      if (!outBlob && state.format === 'mp4' && window.MediaMp4 && (await window.MediaMp4.canHandleMp4(file))) {
+        outBlob = await window.MediaMp4.processMp4(file, {
+          mode: state.mode,
+          startSec,
+          endSec,
+          repeats,
+          onProgress: (pct) => {
+            if (pct > 0 && pct < 100) setBusy(true, `Hazırlanıyor %${pct}…`);
+          },
+        });
       }
 
-      setBusy(true, 'Hazırlanıyor…');
-      const procRes = await fetch(`/api/upload/process/${encodeURIComponent(jobId)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const procData = await procRes.json().catch(() => ({}));
-      if (!procRes.ok) {
-        throw new Error(procData.error || 'Dosya işlenemedi.');
+      // Universal path 3: Self-hosted in-browser FFmpeg.wasm + WORKERFS (0 network upload!)
+      // Converts M4A/OPUS/WebM/WAV/MP4->MP3 or MKV/WebM/MOV->MP4 locally, then repeats zero-copy
+      if (!outBlob) {
+        if (!window.MediaFfmpeg) {
+          throw new Error('Dönüştürücü modülü yüklenemedi. Sayfayı yenileyip tekrar dene.');
+        }
+        outBlob = await window.MediaFfmpeg.processWithFfmpeg(file, {
+          mode: state.mode,
+          startSec,
+          endSec,
+          repeats,
+          format: state.format,
+          durationSec: state.duration,
+          onStage: (text) => setBusy(true, text),
+          onProgress: (pct) => {
+            if (pct > 0 && pct < 100) setBusy(true, `Hazırlanıyor %${pct}…`);
+          },
+        });
       }
 
-      setBusy(true, 'İndiriliyor…');
-      const downloadUrl = `/api/file/${encodeURIComponent(procData.jobId)}`;
-      window.location.assign(downloadUrl);
-
-      setTimeout(() => {
-        setBusy(false, 'İndir');
-      }, 1800);
+      const filename = sanitizeFilename(file.name, repeats, state.format);
+      const url = triggerBlobDownload(outBlob, filename);
+      setReadyFallback(url, filename, outBlob.size);
+      setBusy(false, 'İndir');
     } catch (err) {
       setBusy(false, 'İndir');
-      const msg = err && err.message && err.message !== 'Load failed'
+      const msg = err && err.message
         ? err.message
-        : 'Dosya yüklenirken bağlantı hatası oluştu. Lütfen tekrar dene.';
-      setStatus(msg);
+        : 'Dosya hazırlanamadı. Lütfen tekrar dene.';
+      setError(msg);
     }
   });
 

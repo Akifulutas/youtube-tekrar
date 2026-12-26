@@ -595,6 +595,17 @@ a,
   text-align: center;
 }
 
+.status-msg.is-ready {
+  color: var(--ink-secondary);
+}
+
+.status-link {
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .status-msg[hidden] {
   display: none;
 }
