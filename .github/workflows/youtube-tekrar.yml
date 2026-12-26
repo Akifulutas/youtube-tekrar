@@ -60,12 +60,13 @@ jobs:
           ffmpeg -version | head -n 1
 
       - name: Opsiyonel YouTube cookies hazırla
-        if: ${{ secrets.YT_COOKIES != '' }}
         env:
           YT_COOKIES_CONTENT: ${{ secrets.YT_COOKIES }}
         run: |
-          printf '%s\n' "$YT_COOKIES_CONTENT" > "${RUNNER_TEMP}/cookies.txt"
-          chmod 600 "${RUNNER_TEMP}/cookies.txt"
+          if [ -n "$YT_COOKIES_CONTENT" ]; then
+            printf '%s\n' "$YT_COOKIES_CONTENT" > "${RUNNER_TEMP}/cookies.txt"
+            chmod 600 "${RUNNER_TEMP}/cookies.txt"
+          fi
 
       - name: Videoyu kes ve tekrarla
         env:
