@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const fs = require('fs');
 const path = require('path');
 
 const app = express();
@@ -29,16 +30,27 @@ app.use(express.static(PUBLIC_DIR, {
   },
 }));
 
-app.get('/apk/Yaseminin-Kuran-Tekrarlayicisi.apk', (_req, res) => {
+app.get('/apk/Yaseminin-Kuran-Tekrarlayicisi.apk', (req, res) => {
   const apkPath = path.join(PUBLIC_DIR, 'apk', 'Yaseminin-Kuran-Tekrarlayicisi-arm64.apk');
+  if (!fs.existsSync(apkPath)) {
+    return res.status(404).send('APK bulunamadı.');
+  }
+  res.status(200);
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
   res.setHeader('Content-Disposition', 'attachment; filename="Yaseminin-Kuran-Tekrarlayicisi.apk"');
-  res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.sendFile(apkPath, { cacheControl: false }, (err) => {
-    if (err && !res.headersSent) {
-      res.status(err.statusCode || 404).send('APK bulunamadı.');
-    }
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.method === 'HEAD') {
+    return res.end();
+  }
+  // Stream with chunked transfer encoding (no Content-Length) so Cloud Run supports >32 MiB responses
+  res.flushHeaders();
+  const stream = fs.createReadStream(apkPath, { highWaterMark: 256 * 1024 });
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).end();
+    else res.end();
   });
+  res.on('close', () => stream.destroy());
+  stream.pipe(res);
 });
 
 app.get('/health', (_req, res) => {
