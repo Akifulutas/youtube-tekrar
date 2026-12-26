@@ -143,6 +143,11 @@ a,
   justify-content: center;
 }
 
+.multi-remove[hidden],
+.add-video-btn[hidden] {
+  display: none;
+}
+
 .multi-remove:hover {
   background: rgba(20, 20, 19, 0.12);
   color: var(--ink);
