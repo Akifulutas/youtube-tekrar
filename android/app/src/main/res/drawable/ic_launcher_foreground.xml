@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist repeat loop icon in warm ivory -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,46 L68,46 C73.5,46 78,50.5 78,56 L78,58"
+        android:strokeWidth="5.2"
+        android:strokeColor="#F6F5F1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M62,38 L70,46 L62,54"
+        android:strokeWidth="5.2"
+        android:strokeColor="#F6F5F1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M74,62 L40,62 C34.5,62 30,57.5 30,52 L30,50"
+        android:strokeWidth="5.2"
+        android:strokeColor="#F6F5F1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M46,54 L38,62 L46,70"
+        android:strokeWidth="5.2"
+        android:strokeColor="#F6F5F1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

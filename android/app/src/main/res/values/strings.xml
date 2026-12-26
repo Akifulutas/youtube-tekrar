@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Yasemin\'in Kuran Tekrarlayıcısı</string>
+    <string name="label_link">1. YouTube linki</string>
+    <string name="hint_link">YouTube linkini yapıştır</string>
+    <string name="btn_paste">Yapıştır</string>
+    <string name="label_duration">2. Süre</string>
+    <string name="mode_full">Videonun tamamı</string>
+    <string name="mode_range">Dakika aralığı</string>
+    <string name="label_start">Başlangıç</string>
+    <string name="label_end">Bitiş</string>
+    <string name="label_repeats">3. Kaç tekrar</string>
+    <string name="unit_repeats">tekrar</string>
+    <string name="label_format">4. Format</string>
+    <string name="format_mp3">MP3</string>
+    <string name="format_mp4">MP4</string>
+    <string name="btn_download">İndir</string>
+    <string name="btn_cancel">İptal et</string>
+    <string name="btn_open">Aç</string>
+    <string name="dash">—</string>
+    <string name="notif_channel_name">İndirme durumu</string>
+</resources>

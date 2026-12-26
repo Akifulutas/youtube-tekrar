@@ -12,3 +12,10 @@ __pycache__/
 *.log
 .DS_Store
 public/vendor/ffmpeg/
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+*.jks
+*.keystore
+*.apk
