@@ -22,7 +22,10 @@ const MAX_CONCURRENT_JOBS = 2;
 const MP4_FASTSTART_LIMIT_BYTES = 120 * 1024 * 1024; // 120 MiB
 const JOB_TTL_MS = 6 * 60 * 1000; // 6 dk
 
-const ALLOWED_EXTS = new Set(['mp3', 'mp4', 'm4a', 'wav', 'webm', 'ogg', 'aac', 'flac', 'mov', 'mkv']);
+const ALLOWED_EXTS = new Set([
+  'mp3', 'mp4', 'm4a', 'opus', 'wav', 'webm', 'ogg', 'oga', 'aac', 'flac', 'wma', 'amr',
+  'mov', 'mkv', 'm4v', '3gp', 'ts', 'avi',
+]);
 
 let activeProcessJobs = 0;
 const jobs = new Map();
@@ -96,11 +99,24 @@ app.get('/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/favicon.ico', (_req, res) => {
+app.get(['/favicon.ico', '/apple-touch-icon.png', '/apple-touch-icon-precomposed.png'], (_req, res) => {
   res.status(204).end();
 });
 
+const DOWNLOAD_GRACE_MS = 90 * 1000; // 90 sn (iOS Safari indirme yöneticisi yeniden isteği için)
+
+async function cleanupCompletedJobs() {
+  const now = Date.now();
+  for (const [id, job] of jobs.entries()) {
+    if (job.firstDownloadAt && now - job.firstDownloadAt > 30 * 1000) {
+      await cleanupJob(id);
+    }
+  }
+}
+
 app.post('/api/upload/init', express.json({ limit: '32kb' }), async (req, res) => {
+  await cleanupCompletedJobs();
+
   const { filename, size } = req.body || {};
   const fileSize = Number(size);
 
@@ -136,10 +152,12 @@ app.post('/api/upload/init', express.json({ limit: '32kb' }), async (req, res) =
       receivedBytes: 0,
       clipPath: null,
       clipSize: 0,
+      outPath: null,
+      buildPromise: null,
+      firstDownloadAt: null,
       repeats: 1,
       format: 'mp3',
       outFilename: null,
-      consumed: false,
       timer,
     });
 
@@ -265,7 +283,8 @@ app.post('/api/upload/process/:jobId', express.json({ limit: '32kb' }), async (r
       }
 
       if (!fastCopied) {
-        const bitrate = clipDuration && clipDuration > 900 ? '128k' : '192k';
+        const isLongAudio = (clipDuration && clipDuration > 900) || (!isRange && job.receivedBytes > 12 * 1024 * 1024);
+        const bitrate = isLongAudio ? '128k' : '192k';
         const ffArgs = ['-hide_banner', '-loglevel', 'error', '-y'];
         if (isRange && clipDuration > 0) {
           ffArgs.push('-ss', String(startSec), '-t', String(clipDuration));
@@ -377,11 +396,51 @@ app.post('/api/upload/process/:jobId', express.json({ limit: '32kb' }), async (r
     if (format === 'mp4' && (stderr.includes('matches no streams') || stderr.includes('does not contain any stream'))) {
       return res.status(400).json({ error: 'Bu dosya yalnızca ses içeriyor. MP3 formatını seç.' });
     }
-    return res.status(422).json({ error: 'Dosya işlenemedi. Geçerli bir MP3 veya MP4 dosyası seçtiğinden emin ol.' });
+    return res.status(422).json({ error: 'Dosya işlenemedi. Geçerli bir ses veya video dosyası seçtiğinden emin ol.' });
   } finally {
     activeProcessJobs = Math.max(0, activeProcessJobs - 1);
   }
 });
+
+function ensureBufferedOutput(job) {
+  if (job.outPath) return Promise.resolve(job.outPath);
+  if (job.buildPromise) return job.buildPromise;
+
+  job.buildPromise = (async () => {
+    const { dir, clipPath, repeats, format } = job;
+    const listPath = path.join(dir, 'list.txt');
+    const clipBasename = path.basename(clipPath);
+    const listContent = Array.from({ length: repeats }, () => `file '${clipBasename}'`).join('\n') + '\n';
+    await fsp.writeFile(listPath, listContent, 'utf8');
+
+    const outPath = path.join(dir, format === 'mp3' ? 'out.mp3' : 'out.mp4');
+    const args = [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-y',
+      '-f', 'concat',
+      '-safe', '0',
+      '-i', listPath,
+      '-c', 'copy',
+    ];
+    if (format === 'mp4') {
+      args.push('-movflags', '+faststart');
+    }
+    args.push(outPath);
+
+    await runProcess(FFMPEG_BIN, args, { cwd: dir, timeout: 180000 });
+    job.outPath = outPath;
+    // Free intermediate clip now that concatenated output is ready
+    try {
+      await fsp.rm(clipPath, { force: true });
+    } catch {
+      // ignore
+    }
+    return outPath;
+  })();
+
+  return job.buildPromise;
+}
 
 app.get('/api/file/:jobId', async (req, res) => {
   const { jobId } = req.params;
@@ -390,10 +449,15 @@ app.get('/api/file/:jobId', async (req, res) => {
   }
 
   const job = jobs.get(jobId);
-  if (!job || job.stage !== 'ready' || job.consumed) {
+  if (!job || job.stage !== 'ready') {
     return res.status(404).send('İndirme bağlantısının süresi doldu. Lütfen tekrar oluşturun.');
   }
-  job.consumed = true;
+
+  if (!job.firstDownloadAt) {
+    job.firstDownloadAt = Date.now();
+    if (job.timer) clearTimeout(job.timer);
+    job.timer = setTimeout(() => cleanupJob(jobId), DOWNLOAD_GRACE_MS);
+  }
 
   const { dir, clipPath, clipSize, repeats, format, outFilename } = job;
   const contentType = format === 'mp3' ? 'audio/mpeg' : 'video/mp4';
@@ -403,23 +467,28 @@ app.get('/api/file/:jobId', async (req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="${outFilename}"; filename*=UTF-8''${encodedFilename}`);
   res.setHeader('Cache-Control', 'no-store');
 
-  const finishCleanup = () => {
-    cleanupJob(jobId);
-  };
-
   try {
-    if (repeats === 1) {
-      res.setHeader('Content-Length', String(clipSize));
-      const readStream = fs.createReadStream(clipPath);
-      readStream.on('error', () => {
-        if (!res.headersSent) res.status(500).end();
-        else res.end();
-        finishCleanup();
+    const estimatedTotal = clipSize * repeats;
+
+    const sendBuffered = (filePath) => {
+      res.sendFile(filePath, { cacheControl: false }, (err) => {
+        if (err && !res.headersSent) {
+          res.status(err.statusCode || 500).end();
+        }
       });
-      res.on('close', finishCleanup);
-      res.on('finish', finishCleanup);
-      readStream.pipe(res);
-      return;
+    };
+
+    if (repeats === 1) {
+      return sendBuffered(clipPath);
+    }
+
+    if (estimatedTotal <= MP4_FASTSTART_LIMIT_BYTES) {
+      const outPath = await ensureBufferedOutput(job);
+      return sendBuffered(outPath);
+    }
+
+    if (req.method === 'HEAD') {
+      return res.status(200).end();
     }
 
     const listPath = path.join(dir, 'list.txt');
@@ -427,102 +496,33 @@ app.get('/api/file/:jobId', async (req, res) => {
     const listContent = Array.from({ length: repeats }, () => `file '${clipBasename}'`).join('\n') + '\n';
     await fsp.writeFile(listPath, listContent, 'utf8');
 
-    if (format === 'mp3') {
-      const ff = spawn(
-        FFMPEG_BIN,
-        [
-          '-hide_banner',
-          '-loglevel', 'error',
-          '-f', 'concat',
-          '-safe', '0',
-          '-i', listPath,
-          '-c', 'copy',
-          '-f', 'mp3',
-          'pipe:1',
-        ],
-        { cwd: dir }
-      );
-
-      res.on('close', () => {
-        try { ff.kill('SIGKILL'); } catch { /* ignore */ }
-        finishCleanup();
-      });
-
-      ff.stdout.pipe(res);
-      ff.on('error', () => {
-        if (!res.headersSent) res.status(500).end();
-        else res.end();
-        finishCleanup();
-      });
-      ff.on('close', () => {
-        finishCleanup();
-      });
-      return;
-    }
-
-    const estimatedTotal = clipSize * repeats;
-    if (estimatedTotal <= MP4_FASTSTART_LIMIT_BYTES) {
-      const outPath = path.join(dir, 'out.mp4');
-      await runProcess(
-        FFMPEG_BIN,
-        [
-          '-hide_banner',
-          '-loglevel', 'error',
-          '-y',
-          '-f', 'concat',
-          '-safe', '0',
-          '-i', listPath,
-          '-c', 'copy',
-          '-movflags', '+faststart',
-          outPath,
-        ],
-        { cwd: dir, timeout: 180000 }
-      );
-      const outStat = await fsp.stat(outPath);
-      res.setHeader('Content-Length', String(outStat.size));
-      const readStream = fs.createReadStream(outPath);
-      readStream.on('error', () => {
-        if (!res.headersSent) res.status(500).end();
-        else res.end();
-        finishCleanup();
-      });
-      res.on('close', finishCleanup);
-      res.on('finish', finishCleanup);
-      readStream.pipe(res);
+    const ffArgs = [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-f', 'concat',
+      '-safe', '0',
+      '-i', listPath,
+      '-c', 'copy',
+    ];
+    if (format === 'mp4') {
+      ffArgs.push('-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', 'pipe:1');
     } else {
-      const ff = spawn(
-        FFMPEG_BIN,
-        [
-          '-hide_banner',
-          '-loglevel', 'error',
-          '-f', 'concat',
-          '-safe', '0',
-          '-i', listPath,
-          '-c', 'copy',
-          '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
-          '-f', 'mp4',
-          'pipe:1',
-        ],
-        { cwd: dir }
-      );
-
-      res.on('close', () => {
-        try { ff.kill('SIGKILL'); } catch { /* ignore */ }
-        finishCleanup();
-      });
-
-      ff.stdout.pipe(res);
-      ff.on('error', () => {
-        if (!res.headersSent) res.status(500).end();
-        else res.end();
-        finishCleanup();
-      });
-      ff.on('close', () => {
-        finishCleanup();
-      });
+      ffArgs.push('-f', 'mp3', 'pipe:1');
     }
-  } catch {
-    finishCleanup();
+
+    const ff = spawn(FFMPEG_BIN, ffArgs, { cwd: dir });
+
+    res.on('close', () => {
+      try { ff.kill('SIGKILL'); } catch { /* ignore */ }
+    });
+
+    ff.stdout.pipe(res);
+    ff.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+  } catch (err) {
+    console.error('[file download error]', err?.message || err);
     if (!res.headersSent) {
       res.status(500).send('Dosya hazırlanırken hata oluştu.');
     } else {

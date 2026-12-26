@@ -49,14 +49,18 @@ body {
 .shell {
   min-height: 100dvh;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 28px 16px;
+  flex-direction: column;
+  padding:
+    max(24px, env(safe-area-inset-top))
+    max(16px, env(safe-area-inset-right))
+    max(28px, env(safe-area-inset-bottom))
+    max(16px, env(safe-area-inset-left));
 }
 
 .card {
   width: 100%;
   max-width: 448px;
+  margin: auto;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
@@ -65,6 +69,13 @@ body {
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+button,
+a,
+.dropzone {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
 }
 
 .title {
@@ -82,6 +93,35 @@ body {
   gap: 8px;
 }
 
+.step-row {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.step-num {
+  flex-shrink: 0;
+  width: 30px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 2.15rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.04em;
+  color: var(--ink);
+  user-select: none;
+}
+
+.step-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .label {
   font-size: 0.8125rem;
   font-weight: 500;
@@ -93,14 +133,14 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 44px;
-  padding: 0 14px;
+  min-height: 48px;
+  padding: 10px 14px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--ink);
   text-decoration: none;
-  font-size: 0.9rem;
+  font-size: 0.925rem;
   font-weight: 500;
   transition: border-color 140ms ease, background-color 140ms ease, transform 110ms ease;
 }
@@ -559,19 +599,100 @@ body {
   display: none;
 }
 
+@media (pointer: coarse), (max-width: 480px) {
+  .slider-wrap {
+    height: 36px;
+  }
+
+  .range-thumb {
+    height: 36px;
+    touch-action: none;
+  }
+
+  .range-thumb::-webkit-slider-thumb {
+    width: 24px;
+    height: 24px;
+  }
+
+  .range-thumb::-moz-range-thumb {
+    width: 24px;
+    height: 24px;
+  }
+}
+
 @media (max-width: 480px) {
+  .shell {
+    padding:
+      max(16px, env(safe-area-inset-top))
+      max(12px, env(safe-area-inset-right))
+      max(20px, env(safe-area-inset-bottom))
+      max(12px, env(safe-area-inset-left));
+  }
+
   .card {
-    padding: 26px 20px 22px;
+    padding: 24px 18px 22px;
     border-radius: 18px;
+    gap: 18px;
+  }
+
+  .title {
+    font-size: 1.45rem;
+  }
+
+  .step-row {
+    gap: 12px;
+  }
+
+  .step-num {
+    width: 28px;
+    font-size: 2rem;
+  }
+
+  .ext-link,
+  .dropzone {
+    min-height: 48px;
+    height: auto;
+  }
+
+  .seg-btn {
+    height: 42px;
+    padding: 0 6px;
+    white-space: nowrap;
+  }
+
+  .input,
+  .range-inputs .input,
+  .repeat-input {
+    font-size: 1rem;
+  }
+
+  .repeat-row {
+    height: 50px;
   }
 
   .repeat-input-wrap {
-    flex: 0 0 36%;
+    flex: 0 0 38%;
     padding: 0 10px 0 12px;
   }
 
   .repeat-output {
     padding: 0 12px 0 10px;
-    font-size: 0.8rem;
+    font-size: 0.82rem;
+  }
+
+  .download-btn {
+    height: 50px;
+    font-size: 1rem;
+  }
+}
+
+@media (max-width: 380px) {
+  .seg-btn {
+    font-size: 0.8125rem;
+  }
+
+  .ext-link,
+  .dropzone-text {
+    font-size: 0.875rem;
   }
 }

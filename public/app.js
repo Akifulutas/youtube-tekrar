@@ -2,7 +2,7 @@
 
 (() => {
   const MAX_UPLOAD_BYTES = 180 * 1024 * 1024;
-  const CHUNK_SIZE = 6 * 1024 * 1024; // 6 MiB chunks (safe below Cloud Run 32 MiB HTTP/1.1 cap)
+  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MiB chunks (rock-solid on iOS/Safari & mobile networks)
 
   const form = document.getElementById('loop-form');
   const dropzone = document.getElementById('file-dropzone');
@@ -200,10 +200,60 @@
     formatMp4Btn.setAttribute('aria-checked', String(!isMp3));
   }
 
+  function readBlobAsArrayBuffer(blob) {
+    if (typeof blob.arrayBuffer === 'function') {
+      return blob.arrayBuffer().catch(() => new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+        reader.readAsArrayBuffer(blob);
+      }));
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+
+  function sendChunkWithRetry(jobId, arrayBuffer, maxRetries = 2) {
+    const attempt = (n) => new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/upload/chunk/${encodeURIComponent(jobId)}`, true);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.timeout = 90000;
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve();
+        } else {
+          let msg = 'Dosya yüklenemedi.';
+          try {
+            const parsed = JSON.parse(xhr.responseText);
+            if (parsed && parsed.error) msg = parsed.error;
+          } catch {
+            // ignore
+          }
+          reject(new Error(msg));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Bağlantı kesildi. Lütfen tekrar dene.'));
+      xhr.ontimeout = () => reject(new Error('Yükleme zaman aşımına uğradı. Lütfen tekrar dene.'));
+      xhr.send(new Uint8Array(arrayBuffer));
+    }).catch((err) => {
+      if (n < maxRetries) {
+        return new Promise((r) => setTimeout(r, 700)).then(() => attempt(n + 1));
+      }
+      throw err;
+    });
+
+    return attempt(0);
+  }
+
   function probeLocalMedia(file) {
     return new Promise((resolve) => {
       const objectUrl = URL.createObjectURL(file);
-      const isAudioHint = file.type.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(file.name);
+      const isAudioHint = file.type.startsWith('audio/') || /\.(mp3|m4a|opus|wav|ogg|oga|aac|flac|wma|amr)$/i.test(file.name);
       const el = document.createElement(isAudioHint ? 'audio' : 'video');
       el.preload = 'metadata';
       el.muted = true;
@@ -247,7 +297,7 @@
 
     state.file = file;
     dropzone.classList.add('has-file');
-    dropzoneText.textContent = 'Dosya seç';
+    dropzoneText.textContent = 'Teyze burada seç dosyayı';
     dropzoneHint.textContent = formatSize(file.size);
 
     fileMeta.hidden = false;
@@ -372,7 +422,7 @@
     setStatus('');
 
     if (!state.file) {
-      setStatus('Önce 2. adımdan bir MP3 veya MP4 dosyası yükle.');
+      setStatus('Önce 2. adımdan bir ses veya video dosyası seç.');
       dropzone.focus();
       return;
     }
@@ -433,15 +483,8 @@
       while (offset < totalSize) {
         const end = Math.min(offset + CHUNK_SIZE, totalSize);
         const slice = state.file.slice(offset, end);
-        const chunkRes = await fetch(`/api/upload/chunk/${encodeURIComponent(jobId)}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: slice,
-        });
-        if (!chunkRes.ok) {
-          const errData = await chunkRes.json().catch(() => ({}));
-          throw new Error(errData.error || 'Dosya yüklenemedi.');
-        }
+        const buf = await readBlobAsArrayBuffer(slice);
+        await sendChunkWithRetry(jobId, buf);
         offset = end;
         const pct = Math.min(100, Math.round((offset / totalSize) * 100));
         setBusy(true, `Yükleniyor %${pct}…`);
@@ -459,19 +502,18 @@
       }
 
       setBusy(true, 'İndiriliyor…');
-      const link = document.createElement('a');
-      link.href = `/api/file/${encodeURIComponent(procData.jobId)}`;
-      link.download = procData.filename || `tekrar.${state.format}`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      const downloadUrl = `/api/file/${encodeURIComponent(procData.jobId)}`;
+      window.location.assign(downloadUrl);
 
       setTimeout(() => {
         setBusy(false, 'İndir');
-      }, 1200);
+      }, 1800);
     } catch (err) {
       setBusy(false, 'İndir');
-      setStatus(err.message || 'Bir hata oluştu.');
+      const msg = err && err.message && err.message !== 'Load failed'
+        ? err.message
+        : 'Dosya yüklenirken bağlantı hatası oluştu. Lütfen tekrar dene.';
+      setStatus(msg);
     }
   });
 

@@ -2,13 +2,15 @@
 <html lang="tr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f5f1">
+  <meta name="apple-mobile-web-app-title" content="Kuran Tekrar">
   <title>Yasemin'in Kuran Tekrarlayıcısı</title>
   <meta name="description" content="Videonu veya ses kaydını indir, buraya yükle; tamamını ya da seçtiğin dakika aralığını dilediğin kadar tekrarlayıp MP3 veya MP4 olarak indir.">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -17,36 +19,39 @@
       <h1 id="app-title" class="title">Yasemin'in Kuran Tekrarlayıcısı</h1>
 
       <!-- 1. Adım: yt1s üzerinden indir -->
-      <section class="field">
-        <span class="label">1. Önce YouTube'dan videoyu veya sesi indir</span>
-        <a
-          id="yt1s-link"
-          href="https://yt1s.com.co/en230/"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="ext-link"
-        >
-          <span>yt1s.com.co üzerinden indir</span>
-          <span class="ext-arrow" aria-hidden="true">↗</span>
-        </a>
+      <section class="field step-row">
+        <span class="step-num" aria-hidden="true">1</span>
+        <div class="step-body">
+          <a
+            id="yt1s-link"
+            href="https://yt1s.com.co/en230/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="ext-link"
+          >
+            <span>Teyze buradan indir</span>
+            <span class="ext-arrow" aria-hidden="true">↗</span>
+          </a>
+        </div>
       </section>
 
       <!-- 2. Adım: İndirilen dosyayı yükle -->
-      <section class="field">
-        <label for="file-input" class="label">2. İndirdiğin dosyayı buraya yükle</label>
-        <div id="file-dropzone" class="dropzone" tabindex="0" role="button" aria-label="MP3 veya MP4 dosyası seç">
-          <input
-            id="file-input"
-            type="file"
-            class="file-native"
-            accept="audio/*,video/*,.mp3,.mp4,.m4a,.wav,.webm,.ogg,.aac,.mov,.mkv"
-          >
-          <span id="dropzone-text" class="dropzone-text">Dosya seç</span>
-          <span id="dropzone-hint" class="dropzone-hint"></span>
-        </div>
-        <div id="file-meta" class="meta" aria-live="polite" hidden>
-          <span id="file-name" class="meta-title"></span>
-          <span id="file-duration" class="meta-duration mono"></span>
+      <section class="field step-row">
+        <span class="step-num" aria-hidden="true">2</span>
+        <div class="step-body">
+          <div id="file-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Teyze burada seç dosyayı">
+            <input
+              id="file-input"
+              type="file"
+              class="file-native"
+            >
+            <span id="dropzone-text" class="dropzone-text">Teyze burada seç dosyayı</span>
+            <span id="dropzone-hint" class="dropzone-hint"></span>
+          </div>
+          <div id="file-meta" class="meta" aria-live="polite" hidden>
+            <span id="file-name" class="meta-title"></span>
+            <span id="file-duration" class="meta-duration mono"></span>
+          </div>
         </div>
       </section>
 
@@ -72,7 +77,6 @@
                 class="input mono"
                 value="00:00"
                 placeholder="00:00"
-                inputmode="numeric"
                 autocomplete="off"
               >
             </div>
@@ -85,7 +89,6 @@
                 class="input mono"
                 value="01:00"
                 placeholder="05:00"
-                inputmode="numeric"
                 autocomplete="off"
               >
             </div>
