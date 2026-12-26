@@ -68,6 +68,35 @@ object TimeUtils {
         }
     }
 
+    /**
+     * Keeps a time field shaped as mm:ss (or h:mm:ss). Digits fill in from the right, so the colon
+     * is never typed or deleted by hand: 5 -> 00:05, 530 -> 05:30, 10530 -> 1:05:30.
+     * Returns the formatted text and the caret position in it.
+     */
+    fun maskClock(text: String, caret: Int): Pair<String, Int> {
+        val digitsAfterCaret = text.drop(caret.coerceIn(0, text.length)).count { it in '0'..'9' }
+        val digits = text.filter { it in '0'..'9' }.trimStart('0').take(6).padStart(4, '0')
+        val head = digits.dropLast(4)
+        val tail = digits.takeLast(4)
+        val out = (if (head.isEmpty()) "" else "$head:") + tail.take(2) + ":" + tail.drop(2)
+
+        var pos = out.length
+        var remaining = digitsAfterCaret
+        while (pos > 0 && remaining > 0) {
+            pos--
+            if (out[pos] != ':') remaining--
+        }
+        return out to pos
+    }
+
+    /** Like [parseClock], but carries overflow instead of rejecting it: 01:90 -> 150 seconds. */
+    fun parseClockLenient(text: String?): Long? {
+        parseClock(text)?.let { return it }
+        val parts = text?.trim()?.split(':') ?: return null
+        if (parts.size !in 2..3) return null
+        return parts.fold(0L) { acc, p -> acc * 60L + (p.toLongOrNull() ?: return null) }
+    }
+
     fun formatTotalDuration(totalSeconds: Long): String? {
         if (totalSeconds <= 0L) return null
         if (totalSeconds < 60L) {

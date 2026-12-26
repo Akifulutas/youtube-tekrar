@@ -1,6 +1,7 @@
 package com.yasemin.kurantekrar
 
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -80,9 +81,21 @@ object LibraryRepository {
         }
 
         val sorted = byUri.values.sortedByDescending { it.createdAtMs }
-        synchronized(lock) { writeStoreLocked(appContext, sorted) }
-        _items.value = sorted
-        return sorted
+        val merged = synchronized(lock) {
+            // The scan above is slow: keep names and positions the user changed in the meantime
+            val latest = readStoreLocked(appContext).associateBy { it.uriString }
+            sorted.map { item ->
+                latest[item.uriString]?.let {
+                    item.copy(
+                        title = it.title,
+                        displayName = it.displayName,
+                        lastPositionMs = it.lastPositionMs
+                    )
+                } ?: item
+            }.also { writeStoreLocked(appContext, it) }
+        }
+        _items.value = merged
+        return merged
     }
 
     fun recordGeneratedItem(
@@ -143,6 +156,45 @@ object LibraryRepository {
         }
         if (updated != null) {
             _items.value = updated
+        }
+    }
+
+    /** Renames the library entry and, where Android allows it, the shared file itself. */
+    fun renameItem(context: Context, item: LibraryItem, newTitle: String) {
+        val title = newTitle.trim()
+        if (title.isEmpty()) return
+        val appContext = context.applicationContext
+        val newFileName = renameMediaStoreFile(appContext, item, title)
+        val updated = synchronized(lock) {
+            val next = readStoreLocked(appContext).map {
+                if (it.uriString == item.uriString) {
+                    it.copy(title = title, displayName = newFileName ?: it.displayName)
+                } else {
+                    it
+                }
+            }
+            writeStoreLocked(appContext, next)
+            next
+        }
+        _items.value = updated
+    }
+
+    /** The content URI stays valid after this. Returns the resulting file name, null if unchanged. */
+    private fun renameMediaStoreFile(context: Context, item: LibraryItem, title: String): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val uri = Uri.parse(item.uriString)
+        if (uri.authority != MediaStore.AUTHORITY) return null
+        return try {
+            val ext = item.displayName.substringAfterLast('.', if (item.isVideo) "mp4" else "mp3")
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, TimeUtils.sanitizeFilename(title, item.repeats, ext))
+            }
+            if (context.contentResolver.update(uri, values, null, null) <= 0) return null
+            context.contentResolver.query(
+                uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null
+            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        } catch (_: Throwable) {
+            null
         }
     }
 

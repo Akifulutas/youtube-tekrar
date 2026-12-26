@@ -16,13 +16,18 @@ import android.os.Bundle
 import android.os.Looper
 import android.os.Process
 import android.text.Editable
+import android.text.InputFilter
+import android.text.InputType
 import android.text.TextWatcher
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -729,17 +734,50 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showLibraryItemMenu(item: LibraryItem) {
-        val options = arrayOf("Oynat", "Paylaş", "Sil")
+        val options = arrayOf("Oynat", "Adını değiştir", "Paylaş", "Sil")
         AlertDialog.Builder(this)
             .setTitle(item.title)
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> playLibraryItem(item, openFullPlayer = true)
-                    1 -> shareLibraryItem(item)
-                    2 -> confirmDeleteItem(item)
+                    1 -> showRenameDialog(item)
+                    2 -> shareLibraryItem(item)
+                    3 -> confirmDeleteItem(item)
                 }
             }
             .show()
+    }
+
+    private fun showRenameDialog(item: LibraryItem) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            filters = arrayOf(InputFilter.LengthFilter(120))
+            setText(item.title)
+            setSelectAllOnFocus(true)
+        }
+        val side = (20 * resources.displayMetrics.density).toInt()
+        val box = FrameLayout(this).apply {
+            setPadding(side, side / 2, side, 0)
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Adını değiştir")
+            .setView(box)
+            .setPositiveButton("Kaydet") { _, _ ->
+                val newTitle = input.text.toString().trim()
+                if (newTitle.isNotEmpty() && newTitle != item.title) {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        LibraryRepository.renameItem(applicationContext, item, newTitle)
+                    }
+                }
+            }
+            .setNegativeButton("Vazgeç", null)
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dialog.show()
+        val saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        input.addTextChangedListener(simpleWatcher { saveBtn.isEnabled = input.text.isNotBlank() })
+        input.requestFocus()
     }
 
     private fun confirmDeleteItem(item: LibraryItem) {
@@ -1174,8 +1212,8 @@ class MainActivity : ComponentActivity() {
             var startSec = 0L
             var endSec = 0L
             if (isRange) {
-                val s = TimeUtils.parseClock(item.itemBinding.itemStartInput.text?.toString())
-                val e = TimeUtils.parseClock(item.itemBinding.itemEndInput.text?.toString())
+                val s = TimeUtils.parseClockLenient(item.itemBinding.itemStartInput.text?.toString())
+                val e = TimeUtils.parseClockLenient(item.itemBinding.itemEndInput.text?.toString())
                 if (s == null || e == null) {
                     showError("${prefix}dakika aralığını 00:00 biçiminde gir.")
                     return null
@@ -1263,7 +1301,7 @@ class MainActivity : ComponentActivity() {
         if (activeTab == TAB_LIBRARY && st is JobState.Running) {
             binding.libraryProgressText.text = st.statusText
             val pct = st.progressPct.coerceIn(0, 100)
-            binding.libraryProgressPct.text = "%$pct"
+            binding.libraryProgressPct.text = if (st.progressPct < 0) "" else "%$pct"
             binding.libraryProgressBar.isIndeterminate = st.progressPct < 0
             if (st.progressPct >= 0) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1299,7 +1337,7 @@ class MainActivity : ComponentActivity() {
 
                 binding.downloadProgressBox.visibility = View.VISIBLE
                 val pct = st.progressPct.coerceIn(0, 100)
-                binding.downloadProgressPct.text = "%$pct"
+                binding.downloadProgressPct.text = if (st.progressPct < 0) "" else "%$pct"
                 binding.downloadProgressBar.isIndeterminate = st.progressPct < 0
                 if (st.progressPct >= 0) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -1458,10 +1496,14 @@ class MainActivity : ComponentActivity() {
             itemBinding.itemModeFullBtn.setOnClickListener { switchItemMode("full") }
             itemBinding.itemModeRangeBtn.setOnClickListener { switchItemMode("range") }
 
+            // Must be registered first so the listeners below always see the formatted time
+            attachClockMask(itemBinding.itemStartInput)
+            attachClockMask(itemBinding.itemEndInput)
+
             itemBinding.itemStartInput.addTextChangedListener(simpleWatcher {
                 if (suppress) return@simpleWatcher
                 DownloadForegroundService.clearTerminalState()
-                val s = TimeUtils.parseClock(itemBinding.itemStartInput.text?.toString())
+                val s = TimeUtils.parseClockLenient(itemBinding.itemStartInput.text?.toString())
                 val dur = durationSec
                 if (s != null && dur != null && dur > 1L) {
                     val maxStart = (dur - 1L).coerceAtLeast(0L)
@@ -1476,7 +1518,7 @@ class MainActivity : ComponentActivity() {
                     val curEnd = itemBinding.itemRangeSlider.getEndSec().coerceIn(clampedStart + 1L, dur)
                     suppress = true
                     itemBinding.itemRangeSlider.setRange(clampedStart, curEnd)
-                    val parsedEnd = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString())
+                    val parsedEnd = TimeUtils.parseClockLenient(itemBinding.itemEndInput.text?.toString())
                     if (parsedEnd != null && parsedEnd <= clampedStart) {
                         itemBinding.itemEndInput.setText(TimeUtils.formatClock(curEnd))
                     }
@@ -1488,7 +1530,7 @@ class MainActivity : ComponentActivity() {
             itemBinding.itemEndInput.addTextChangedListener(simpleWatcher {
                 if (suppress) return@simpleWatcher
                 DownloadForegroundService.clearTerminalState()
-                val e = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString())
+                val e = TimeUtils.parseClockLenient(itemBinding.itemEndInput.text?.toString())
                 val dur = durationSec
                 if (e != null && dur != null && dur > 1L) {
                     val clampedEnd = e.coerceIn(1L, dur)
@@ -1525,6 +1567,37 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        private fun attachClockMask(input: EditText) {
+            input.addTextChangedListener(object : TextWatcher {
+                private var colonDeletedAt = -1
+
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                    colonDeletedAt = if (!suppress && count == 1 && after == 0 && s?.get(start) == ':') start else -1
+                }
+
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+
+                override fun afterTextChanged(s: Editable?) {
+                    if (suppress || s == null) return
+                    var raw = s.toString()
+                    var caret = input.selectionEnd.coerceIn(0, raw.length)
+                    // Backspace on the colon removes the digit before it, so the key never seems dead
+                    if (colonDeletedAt > 0) {
+                        raw = raw.removeRange(colonDeletedAt - 1, colonDeletedAt)
+                        caret = colonDeletedAt - 1
+                    }
+                    colonDeletedAt = -1
+                    val (masked, pos) = TimeUtils.maskClock(raw, caret)
+                    if (masked != s.toString()) {
+                        suppress = true
+                        s.replace(0, s.length, masked)
+                        suppress = false
+                    }
+                    input.setSelection(pos.coerceIn(0, input.text.length))
+                }
+            })
+        }
+
         fun getRawUrl(): String = itemBinding.itemUrlInput.text?.toString()?.trim().orEmpty()
 
         fun setUrl(url: String) {
@@ -1555,16 +1628,16 @@ class MainActivity : ComponentActivity() {
         fun getClipSeconds(): Long? {
             if (TimeUtils.extractYoutubeUrl(getRawUrl()) == null) return null
             if (itemMode == "full") return durationSec?.takeIf { it > 0L }
-            val s = TimeUtils.parseClock(itemBinding.itemStartInput.text?.toString()) ?: return null
-            val e = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString()) ?: return null
+            val s = TimeUtils.parseClockLenient(itemBinding.itemStartInput.text?.toString()) ?: return null
+            val e = TimeUtils.parseClockLenient(itemBinding.itemEndInput.text?.toString()) ?: return null
             return if (e > s) e - s else null
         }
 
         fun normalizeRange() {
             val dur = durationSec ?: return
             if (dur <= 1L) return
-            val s = TimeUtils.parseClock(itemBinding.itemStartInput.text?.toString())
-            val e = TimeUtils.parseClock(itemBinding.itemEndInput.text?.toString())
+            val s = TimeUtils.parseClockLenient(itemBinding.itemStartInput.text?.toString())
+            val e = TimeUtils.parseClockLenient(itemBinding.itemEndInput.text?.toString())
             val (cs, ce) = TimeUtils.clampRange(s, e, dur)
             suppress = true
             itemBinding.itemStartInput.setText(TimeUtils.formatClock(cs))

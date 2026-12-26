@@ -21,6 +21,30 @@ class TimeUtilsTest {
     }
 
     @Test
+    fun maskClockKeepsColon() {
+        fun typed(keys: String) = keys.fold("") { acc, c -> TimeUtils.maskClock(acc + c, acc.length + 1).first }
+        assertEquals("00:05", typed("5"))
+        assertEquals("05:30", typed("530"))
+        assertEquals("05:30", typed("0530"))
+        assertEquals("05:30", typed("05:30"))
+        assertEquals("1:05:30", typed("10530"))
+        assertEquals("12:34:56", typed("1234567"))
+        // Backspace at the end, then a deleted colon, then everything deleted
+        assertEquals("00:53" to 5, TimeUtils.maskClock("05:3", 4))
+        assertEquals("05:30" to 3, TimeUtils.maskClock("0530", 2))
+        assertEquals("00:00" to 5, TimeUtils.maskClock("", 0))
+    }
+
+    @Test
+    fun parseClockLenientCarriesOverflow() {
+        assertEquals(150L, TimeUtils.parseClockLenient("01:90"))
+        assertEquals(330L, TimeUtils.parseClockLenient("05:30"))
+        assertEquals(7530L, TimeUtils.parseClockLenient("1:65:30"))
+        assertNull(TimeUtils.parseClockLenient(""))
+        assertNull(TimeUtils.parseClockLenient("a:b"))
+    }
+
+    @Test
     fun formatTotalDurationTurkish() {
         assertEquals("45 sn", TimeUtils.formatTotalDuration(45))
         assertEquals("1 dk", TimeUtils.formatTotalDuration(60))

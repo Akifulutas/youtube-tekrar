@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Process
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.yausername.ffmpeg.FFmpeg
@@ -20,7 +21,9 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 data class VideoMeta(
     val title: String,
@@ -66,7 +69,11 @@ object MediaEngine {
     @Volatile
     private var updatedOnErrorThisSession = false
 
+    /** Give up on a yt-dlp run that prints nothing for this long, instead of waiting forever. */
+    private const val YTDLP_STALL_MS = 90_000L
+
     private val activeYtdlpProcessId = AtomicReference<String?>(null)
+    private val activeYtdlpDir = AtomicReference<String?>(null)
     private val activeFfmpegProcess = AtomicReference<java.lang.Process?>(null)
     private val canceled = AtomicBoolean(false)
 
@@ -78,12 +85,7 @@ object MediaEngine {
 
     fun cancelCurrent() {
         canceled.set(true)
-        activeYtdlpProcessId.getAndSet(null)?.let { pid ->
-            try {
-                YoutubeDL.getInstance().destroyProcessById(pid)
-            } catch (_: Throwable) {
-            }
-        }
+        killActiveYtdlp()
         activeFfmpegProcess.getAndSet(null)?.let { proc ->
             try {
                 proc.destroy()
@@ -93,6 +95,44 @@ object MediaEngine {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    /**
+     * Kills yt-dlp together with the helpers it spawned (FFmpeg, QuickJS). The library only stops
+     * the parent; a surviving child keeps the output pipe open and execute() would never return.
+     */
+    private fun killActiveYtdlp() {
+        val pids = activeYtdlpDir.get()?.let { findProcessTree(it) }.orEmpty()
+        activeYtdlpProcessId.getAndSet(null)?.let { id ->
+            try {
+                YoutubeDL.getInstance().destroyProcessById(id)
+            } catch (_: Throwable) {
+            }
+        }
+        pids.forEach { Process.killProcess(it) }
+    }
+
+    /** Own processes whose command line mentions [token], plus all of their descendants. */
+    private fun findProcessTree(token: String): Set<Int> {
+        val myPid = Process.myPid()
+        val parents = HashMap<Int, Int>()
+        val found = LinkedHashSet<Int>()
+        File("/proc").listFiles()?.forEach { dir ->
+            val pid = dir.name.toIntOrNull() ?: return@forEach
+            if (pid == myPid) return@forEach
+            try {
+                // "pid (comm) state ppid ..." - comm may itself contain spaces or parentheses
+                parents[pid] = File(dir, "stat").readText()
+                    .substringAfterLast(')').trim().split(' ')[1].toInt()
+                if (File(dir, "cmdline").readText().contains(token)) found.add(pid)
+            } catch (_: Throwable) {
+            }
+        }
+        do {
+            val children = parents.filter { (pid, ppid) -> ppid in found && pid !in found }.keys
+            found.addAll(children)
+        } while (children.isNotEmpty())
+        return found
     }
 
     private fun checkCanceled() {
@@ -190,7 +230,8 @@ object MediaEngine {
     }
 
     fun fetchInfo(context: Context, url: String): VideoMeta {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        // Child processes (yt-dlp, QuickJS, FFmpeg) inherit this; BACKGROUND would confine them to slow cores
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
         val appContext = context.applicationContext
         ensureInitialized(appContext)
 
@@ -202,7 +243,7 @@ object MediaEngine {
             req.addOption("--no-warnings")
             req.addOption("--cache-dir", ytdlpCacheDir(appContext).absolutePath)
             if (useAltClient) {
-                req.addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,web")
+                req.addOption("--extractor-args", "youtube:player_client=visionos,android_vr")
             }
             val info = YoutubeDL.getInstance().getInfo(req)
             val title = info.title?.trim().orEmpty()
@@ -232,7 +273,8 @@ object MediaEngine {
         format: String,
         onProgress: (String, Int) -> Unit
     ): DownloadOutput {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+        // Child processes (yt-dlp, QuickJS, FFmpeg) inherit this; BACKGROUND would confine them to slow cores
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
         if (sources.isEmpty()) throw IllegalArgumentException("En az bir video seçmelisin.")
 
         val appContext = context.applicationContext
@@ -307,8 +349,6 @@ object MediaEngine {
                     itemDir = itemDir,
                     format = format,
                     isRange = src.isRange,
-                    startSec = src.startSec,
-                    endSec = src.endSec,
                     labelPrefix = prefix,
                     progressStart = sliceStart,
                     progressEnd = dlEnd,
@@ -417,8 +457,6 @@ object MediaEngine {
         itemDir: File,
         format: String,
         isRange: Boolean,
-        startSec: Long,
-        endSec: Long,
         labelPrefix: String,
         progressStart: Int,
         progressEnd: Int,
@@ -430,7 +468,7 @@ object MediaEngine {
             itemDir.listFiles()?.forEach { it.delete() }
         }
 
-        fun runYtdlp(useSections: Boolean, useAltClient: Boolean): DownloadedSource {
+        fun runYtdlp(useAltClient: Boolean): DownloadedSource {
             cleanDir()
             val req = YoutubeDLRequest(url)
             req.addOption("--no-playlist")
@@ -438,7 +476,6 @@ object MediaEngine {
             req.addOption("--force-ipv4")
             req.addOption("--continue")
             req.addOption("--concurrent-fragments", "4")
-            req.addOption("--throttled-rate", "100K")
             req.addOption("--socket-timeout", "25")
             req.addOption("--retries", "5")
             req.addOption("--fragment-retries", "5")
@@ -447,7 +484,7 @@ object MediaEngine {
             req.addOption("--write-info-json")
 
             if (useAltClient) {
-                req.addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,web")
+                req.addOption("--extractor-args", "youtube:player_client=visionos,android_vr")
             }
 
             if (format == "mp3") {
@@ -460,18 +497,36 @@ object MediaEngine {
                 req.addOption("--merge-output-format", "mp4")
             }
 
-            if (useSections) {
-                req.addOption("--download-sections", "*${startSec}-${endSec}")
-            }
-
             req.addOption("-o", File(itemDir, "raw.%(ext)s").absolutePath)
 
             val pid = "kuran-${UUID.randomUUID().toString().take(8)}"
+            activeYtdlpDir.set(itemDir.absolutePath)
             activeYtdlpProcessId.set(pid)
             var lastReported = progressStart
+            val lastOutputMs = AtomicLong(SystemClock.elapsedRealtime())
+            val finished = AtomicBoolean(false)
+            val merging = AtomicBoolean(false)
+            val stalled = AtomicBoolean(false)
+            val watchdog = thread(name = "ytdlp-watchdog", isDaemon = true) {
+                try {
+                    while (!finished.get()) {
+                        Thread.sleep(2_000L)
+                        val idleMs = SystemClock.elapsedRealtime() - lastOutputMs.get()
+                        if (!finished.get() && !merging.get() && idleMs > YTDLP_STALL_MS) {
+                            stalled.set(true)
+                            killActiveYtdlp()
+                            break
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                }
+            }
             try {
-                onProgress("${labelPrefix}indiriliyor…", progressStart)
-                YoutubeDL.getInstance().execute(req, pid) { progress, _, _ ->
+                // No percentage exists until YouTube answers: show a moving bar, not a frozen one
+                onProgress("${labelPrefix}YouTube'a bağlanılıyor…", -1)
+                YoutubeDL.getInstance().execute(req, pid) { progress, _, line ->
+                    lastOutputMs.set(SystemClock.elapsedRealtime())
+                    if (line.startsWith("[Merger]")) merging.set(true)
                     if (!canceled.get() && progress >= 0f) {
                         val p = progress.toInt().coerceIn(0, 100)
                         val mapped = (progressStart + (p * span) / 100).coerceIn(progressStart, progressEnd)
@@ -481,10 +536,16 @@ object MediaEngine {
                         }
                     }
                 }
-            } catch (_: YoutubeDL.CanceledException) {
-                throw UserCanceledException()
+            } catch (e: Throwable) {
+                if (canceled.get()) throw UserCanceledException()
+                if (stalled.get()) throw IOException("yt-dlp timed out")
+                if (e is YoutubeDL.CanceledException) throw UserCanceledException()
+                throw e
             } finally {
+                finished.set(true)
+                watchdog.interrupt()
                 activeYtdlpProcessId.compareAndSet(pid, null)
+                activeYtdlpDir.compareAndSet(itemDir.absolutePath, null)
             }
 
             checkCanceled()
@@ -517,31 +578,22 @@ object MediaEngine {
                 file = mediaFile,
                 title = title,
                 durationSec = dur,
-                needsLocalTrim = isRange && !useSections
+                needsLocalTrim = isRange
             )
         }
 
-        // Fast path for ranges: download only the requested time section directly
-        if (isRange) {
-            try {
-                return runYtdlp(useSections = true, useAltClient = false)
-            } catch (e: UserCanceledException) {
-                throw e
-            } catch (_: Throwable) {
-                checkCanceled()
-            }
-        }
-
+        // Ranges are downloaded whole and trimmed locally. --download-sections hands the transfer to
+        // FFmpeg, which reports no percentage, has no timeout and skips yt-dlp's chunked requests.
         return try {
-            runYtdlp(useSections = false, useAltClient = false)
+            runYtdlp(useAltClient = false)
         } catch (e: UserCanceledException) {
             throw e
         } catch (firstErr: Throwable) {
             checkCanceled()
             // Retry 1: alternative YouTube client (fast, avoids JS/SABR issues)
             try {
-                onProgress("${labelPrefix}yeniden deneniyor…", progressStart)
-                return runYtdlp(useSections = false, useAltClient = true)
+                onProgress("${labelPrefix}yeniden deneniyor…", -1)
+                return runYtdlp(useAltClient = true)
             } catch (e: UserCanceledException) {
                 throw e
             } catch (_: Throwable) {
@@ -552,7 +604,7 @@ object MediaEngine {
             val updated = updateYtdlpOnError(appContext) { msg -> onProgress(msg, progressStart) }
             if (updated) {
                 try {
-                    runYtdlp(useSections = false, useAltClient = false)
+                    runYtdlp(useAltClient = false)
                 } catch (e: UserCanceledException) {
                     throw e
                 } catch (secondErr: Throwable) {
