@@ -29,6 +29,18 @@ app.use(express.static(PUBLIC_DIR, {
   },
 }));
 
+app.get('/apk/Yaseminin-Kuran-Tekrarlayicisi.apk', (_req, res) => {
+  const apkPath = path.join(PUBLIC_DIR, 'apk', 'Yaseminin-Kuran-Tekrarlayicisi-arm64.apk');
+  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+  res.setHeader('Content-Disposition', 'attachment; filename="Yaseminin-Kuran-Tekrarlayicisi.apk"');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.sendFile(apkPath, { cacheControl: false }, (err) => {
+    if (err && !res.headersSent) {
+      res.status(err.statusCode || 404).send('APK bulunamadı.');
+    }
+  });
+});
+
 app.get('/health', (_req, res) => {
   res.json({ ok: true });
 });
