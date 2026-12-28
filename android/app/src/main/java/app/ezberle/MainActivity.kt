@@ -64,6 +64,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
@@ -75,6 +76,7 @@ class MainActivity : ComponentActivity() {
     private var activeTab: Int = TAB_LIBRARY
     private var format: String = "mp3"
     private var suppressRepeatCallbacks = false
+    private var restoringForm = false
 
     private val videoItems = mutableListOf<VideoItemController>()
     private var libraryItems: List<LibraryItem> = emptyList()
@@ -150,6 +152,10 @@ class MainActivity : ComponentActivity() {
 
         override fun onRepeatModeChanged(repeatMode: Int) {
             syncLoopPill()
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            syncSpeedPill()
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -261,12 +267,21 @@ class MainActivity : ComponentActivity() {
     private fun restoreForm(state: Bundle): Boolean {
         val cards = (0 until MAX_VIDEOS).mapNotNull { state.getStringArray("$STATE_CARD$it") }
         if (cards.isEmpty()) return false
-        cards.forEach { addVideoCard(animate = false).restoreState(it) }
-        state.getString(STATE_FORMAT)?.let { setFormat(it) }
-        binding.repeatInput.setText(state.getString(STATE_REPEATS))
-        setMainTab(state.getInt(STATE_TAB))
-        reopenPlayer = state.getBoolean(STATE_PLAYER)
+        restoringForm = true
+        try {
+            cards.forEach { addVideoCard(animate = false).restoreState(it) }
+            state.getString(STATE_FORMAT)?.let { setFormat(it) }
+            binding.repeatInput.setText(state.getString(STATE_REPEATS))
+            setMainTab(state.getInt(STATE_TAB))
+            reopenPlayer = state.getBoolean(STATE_PLAYER)
+        } finally {
+            restoringForm = false
+        }
         return true
+    }
+
+    private fun clearDownloadTerminalState() {
+        if (!restoringForm) DownloadForegroundService.clearTerminalState()
     }
 
     /** Wide windows keep a readable column; on short ones the player shows art and controls side by side. */
@@ -294,9 +309,14 @@ class MainActivity : ComponentActivity() {
                 bottomMargin = topMargin
             }
         }
-        binding.playerControls.layoutParams =
-            if (sideBySide) LinearLayout.LayoutParams(0, wrap, 1.3f) else LinearLayout.LayoutParams(match, wrap)
-        val art = ((if (config.screenHeightDp < 640) 120 else 184) * density).toInt()
+        binding.playerControlsScroll.layoutParams =
+            if (sideBySide) LinearLayout.LayoutParams(0, match, 1.3f) else LinearLayout.LayoutParams(match, wrap)
+        val artDp = when {
+            config.screenHeightDp < 420 -> 96
+            config.screenHeightDp < 640 -> 120
+            else -> 184
+        }
+        val art = (artDp * density).toInt()
         binding.playerArt.layoutParams = binding.playerArt.layoutParams.apply { width = art; height = art }
     }
 
@@ -311,19 +331,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun setupBackNavigation() {
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                when {
-                    isPlayerOverlayOpen -> closePlayerOverlay()
-                    activeTab != TAB_LIBRARY -> setMainTab(TAB_LIBRARY)
-                    else -> {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
-                    }
-                }
+    private val backCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            when {
+                isPlayerOverlayOpen -> closePlayerOverlay()
+                activeTab != TAB_LIBRARY -> setMainTab(TAB_LIBRARY)
             }
-        })
+        }
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, backCallback)
+        syncBackCallback()
+    }
+
+    private fun syncBackCallback() {
+        backCallback.isEnabled = isPlayerOverlayOpen || activeTab != TAB_LIBRARY
     }
 
     private fun setupLibraryList() {
@@ -382,7 +405,9 @@ class MainActivity : ComponentActivity() {
             binding.playerPlayPauseBtn, binding.playerNextBtn, binding.playerBack15Btn, binding.playerFwd15Btn,
             binding.playerLoopBtn, binding.playerSpeedBtn, binding.playerShareBtn
         ).forEach { announceAsButton(it) }
-        binding.libraryProgressBanner.setOnClickListener { setMainTab(TAB_CREATE) }
+        binding.libraryProgressBanner.setOnClickListener {
+            if (LibraryImporter.state.value !is ImportState.Running) setMainTab(TAB_CREATE)
+        }
     }
 
     /** The controls are plain views; screen readers should still call them buttons. */
@@ -431,6 +456,7 @@ class MainActivity : ComponentActivity() {
             showSmooth(binding.libraryPage)
             updateLibraryBanner()
         }
+        syncBackCallback()
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -440,6 +466,7 @@ class MainActivity : ComponentActivity() {
             if (mediaController?.currentMediaItem != null) {
                 openPlayerOverlay()
             } else {
+                reopenPlayer = true
                 ensureMediaControllerConnected()
             }
             return
@@ -468,16 +495,44 @@ class MainActivity : ComponentActivity() {
     // -------------------------------------------------------------------------
 
     private fun ensureMediaControllerConnected() {
-        if (mediaController != null || controllerFuture != null) return
+        if (mediaController?.isConnected == true || controllerFuture?.isDone == false) return
+        mediaController?.removeListener(playerListener)
+        mediaController = null
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        val future = MediaController.Builder(this, token).buildAsync()
+        val future = MediaController.Builder(this, token)
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(controller: MediaController) {
+                    if (mediaController === controller) {
+                        controller.removeListener(playerListener)
+                        mediaController = null
+                        controllerFuture = null
+                        syncPlayerUi()
+                        syncLoopPill()
+                        syncSpeedPill()
+                    }
+                }
+            })
+            .buildAsync()
         controllerFuture = future
         future.addListener(
             {
+                if (isDestroyed || controllerFuture !== future) return@addListener
                 try {
                     val controller = future.get()
+                    if (!controller.isConnected) {
+                        MediaController.releaseFuture(future)
+                        controllerFuture = null
+                        return@addListener
+                    }
                     mediaController = controller
                     controller.addListener(playerListener)
+                    val vs = controller.videoSize
+                    if (vs.width > 0 && vs.height > 0) {
+                        lastVideoWidth = vs.width
+                        lastVideoHeight = vs.height
+                    }
                     pendingPlayRequest?.let { (item, openFull) ->
                         pendingPlayRequest = null
                         startPlaybackOnController(controller, item, openFull)
@@ -486,9 +541,10 @@ class MainActivity : ComponentActivity() {
                     reopenPlayer = false
                     syncPlayerUi()
                     syncLoopPill()
+                    syncSpeedPill()
                     attachVideoSurfaceIfNeeded()
                 } catch (_: Throwable) {
-                    controllerFuture = null
+                    if (controllerFuture === future) controllerFuture = null
                 }
             },
             ContextCompat.getMainExecutor(this)
@@ -511,7 +567,7 @@ class MainActivity : ComponentActivity() {
 
     private fun playLibraryItem(item: LibraryItem, openFullPlayer: Boolean) {
         requestNotificationPermissionOnce()
-        val controller = mediaController
+        val controller = mediaController?.takeIf { it.isConnected }
         if (controller == null) {
             pendingPlayRequest = item to openFullPlayer
             ensureMediaControllerConnected()
@@ -614,6 +670,7 @@ class MainActivity : ComponentActivity() {
     private fun openPlayerOverlay() {
         if (isPlayerOverlayOpen) return
         isPlayerOverlayOpen = true
+        syncBackCallback()
         binding.playerOverlay.animate().cancel()
         binding.playerOverlay.alpha = 0f
         binding.playerOverlay.translationY = 28f * resources.displayMetrics.density
@@ -631,6 +688,7 @@ class MainActivity : ComponentActivity() {
     private fun closePlayerOverlay() {
         if (!isPlayerOverlayOpen) return
         isPlayerOverlayOpen = false
+        syncBackCallback()
         mediaController?.clearVideoSurfaceView(binding.playerVideoSurface)
         binding.playerOverlay.animate().cancel()
         binding.playerOverlay.animate()
@@ -649,7 +707,7 @@ class MainActivity : ComponentActivity() {
     private fun attachVideoSurfaceIfNeeded() {
         val controller = mediaController ?: return
         val item = currentLibraryItem()
-        if (isPlayerOverlayOpen && item?.isVideo == true) {
+        if (isOnScreen && isPlayerOverlayOpen && item?.isVideo == true) {
             binding.playerAudioArtWrap.visibility = View.GONE
             binding.playerVideoWrap.visibility = View.VISIBLE
             controller.setVideoSurfaceView(binding.playerVideoSurface)
@@ -666,6 +724,13 @@ class MainActivity : ComponentActivity() {
         val containerH = binding.playerVideoFrame.height
         if (containerW <= 0 || containerH <= 0) return
 
+        if (lastVideoWidth <= 0 || lastVideoHeight <= 0) {
+            val vs = mediaController?.videoSize
+            if (vs != null && vs.width > 0 && vs.height > 0) {
+                lastVideoWidth = vs.width
+                lastVideoHeight = vs.height
+            }
+        }
         val vw = if (lastVideoWidth > 0) lastVideoWidth else 16
         val vh = if (lastVideoHeight > 0) lastVideoHeight else 9
         val scale = min(containerW.toFloat() / vw.toFloat(), containerH.toFloat() / vh.toFloat())
@@ -731,20 +796,12 @@ class MainActivity : ComponentActivity() {
             syncLoopPill()
         }
 
+        syncSpeedPill()
         binding.playerSpeedBtn.setOnClickListener {
             val c = mediaController ?: return@setOnClickListener
             speedIndex = (speedIndex + 1) % speeds.size
-            val spd = speeds[speedIndex]
-            c.playbackParameters = PlaybackParameters(spd)
-            val label = "${TimeUtils.formatDecimal(spd.toDouble(), 2, labels.locale)}x"
-            binding.playerSpeedBtn.text = label
-            binding.playerSpeedBtn.contentDescription = getString(R.string.player_speed, label)
-            binding.playerSpeedBtn.setBackgroundResource(
-                if (spd != 1.0f) R.drawable.bg_pill_active else R.drawable.bg_pill
-            )
-            binding.playerSpeedBtn.setTextColor(
-                ContextCompat.getColor(this, if (spd != 1.0f) R.color.rose_primary else R.color.ink_secondary)
-            )
+            c.playbackParameters = PlaybackParameters(speeds[speedIndex])
+            syncSpeedPill()
         }
 
         binding.playerShareBtn.setOnClickListener {
@@ -787,6 +844,23 @@ class MainActivity : ComponentActivity() {
         )
         binding.playerLoopBtn.setTextColor(
             ContextCompat.getColor(this, if (isLoopOne) R.color.rose_primary else R.color.ink_secondary)
+        )
+    }
+
+    private fun syncSpeedPill() {
+        val currentSpeed = mediaController?.playbackParameters?.speed ?: 1.0f
+        val matched = speeds.indexOfFirst { abs(it - currentSpeed) < 0.01f }
+        speedIndex = if (matched >= 0) matched else 0
+        val spd = if (matched >= 0) speeds[matched] else currentSpeed
+        val label = "${TimeUtils.formatDecimal(spd.toDouble(), 2, labels.locale)}x"
+        binding.playerSpeedBtn.text = label
+        binding.playerSpeedBtn.contentDescription = getString(R.string.player_speed, label)
+        val active = abs(spd - 1.0f) >= 0.01f
+        binding.playerSpeedBtn.setBackgroundResource(
+            if (active) R.drawable.bg_pill_active else R.drawable.bg_pill
+        )
+        binding.playerSpeedBtn.setTextColor(
+            ContextCompat.getColor(this, if (active) R.color.rose_primary else R.color.ink_secondary)
         )
     }
 
@@ -975,6 +1049,7 @@ class MainActivity : ComponentActivity() {
                     binding.libraryEmptyState.visibility = if (empty) View.VISIBLE else View.GONE
                     binding.libraryList.visibility = if (empty) View.GONE else View.VISIBLE
                     syncPlayerUi()
+                    if (isPlayerOverlayOpen) attachVideoSurfaceIfNeeded()
                 }
             }
         }
@@ -991,7 +1066,7 @@ class MainActivity : ComponentActivity() {
                 Toast.makeText(this, getString(R.string.max_videos, MAX_VIDEOS), Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            DownloadForegroundService.clearTerminalState()
+            clearDownloadTerminalState()
             addVideoCard(animate = true)
             updateTotalDuration()
         }
@@ -1001,7 +1076,7 @@ class MainActivity : ComponentActivity() {
 
         binding.repeatInput.addTextChangedListener(simpleWatcher {
             if (suppressRepeatCallbacks) return@simpleWatcher
-            DownloadForegroundService.clearTerminalState()
+            clearDownloadTerminalState()
             val raw = binding.repeatInput.text?.toString()?.trim().orEmpty()
             val num = raw.toIntOrNull()
             if (num != null && num > 500) {
@@ -1058,7 +1133,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun removeVideoCard(controller: VideoItemController) {
-        DownloadForegroundService.clearTerminalState()
+        clearDownloadTerminalState()
         if (videoItems.size <= 1) {
             controller.clearContent()
             return
@@ -1184,7 +1259,7 @@ class MainActivity : ComponentActivity() {
                             card.translationZ = 0f
                         }
                         .start()
-                    DownloadForegroundService.clearTerminalState()
+                    clearDownloadTerminalState()
                     true
                 }
 
@@ -1271,7 +1346,7 @@ class MainActivity : ComponentActivity() {
         binding.repeatInput.setText(str)
         binding.repeatInput.setSelection(str.length)
         suppressRepeatCallbacks = false
-        DownloadForegroundService.clearTerminalState()
+        clearDownloadTerminalState()
         updateStepperButtonsState()
         updateTotalDuration()
     }
@@ -1288,7 +1363,7 @@ class MainActivity : ComponentActivity() {
 
     private fun setFormat(newFormat: String) {
         if (format == newFormat) return
-        DownloadForegroundService.clearTerminalState()
+        clearDownloadTerminalState()
         format = newFormat
         animateSegmentPill(
             indicator = binding.formatIndicator,
@@ -1428,6 +1503,7 @@ class MainActivity : ComponentActivity() {
     private fun startDownloadPipeline() {
         val sources = collectValidatedSources() ?: return
         val repeats = binding.repeatInput.text?.toString()?.trim()?.toIntOrNull() ?: 1
+        binding.downloadBtn.isEnabled = false
 
         val serviceIntent = Intent(this, DownloadForegroundService::class.java).apply {
             action = DownloadForegroundService.ACTION_START
@@ -1464,6 +1540,7 @@ class MainActivity : ComponentActivity() {
         binding.libraryProgressText.text =
             importing?.let { getString(R.string.import_running, it.index, it.total) } ?: download?.statusText
         binding.libraryProgressHint.setText(if (importing != null) R.string.import_hint else R.string.download_bg_hint)
+        binding.libraryProgressBanner.isClickable = importing == null
         binding.libraryProgressPct.text = if (pct < 0) "" else getString(R.string.percent, pct)
         binding.libraryProgressBar.isIndeterminate = pct < 0
         if (pct >= 0) binding.libraryProgressBar.setProgress(pct, true)
@@ -1472,6 +1549,10 @@ class MainActivity : ComponentActivity() {
 
     private fun confirmImport(media: List<Uri>, libraryJson: String?) {
         setMainTab(TAB_LIBRARY)
+        if (LibraryImporter.state.value is ImportState.Running) {
+            Toast.makeText(this, R.string.import_busy, Toast.LENGTH_SHORT).show()
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle(R.string.import_title)
             .setMessage(resources.getQuantityString(R.plurals.import_message, media.size, media.size))
@@ -1488,8 +1569,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startPendingImport() {
-        importRequest?.let { (media, json) -> LibraryImporter.start(this, media, json) }
+        val pending = importRequest
         importRequest = null
+        if (pending != null && !LibraryImporter.start(this, pending.first, pending.second)) {
+            Toast.makeText(this, R.string.import_busy, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun observeImport() {
@@ -1666,20 +1750,25 @@ class MainActivity : ComponentActivity() {
             }
 
             attachDragReorder(this)
+            itemBinding.itemModeFullBtn.isSelected = true
+            listOf(
+                itemBinding.itemRemoveBtn, itemBinding.itemPasteBtn,
+                itemBinding.itemModeFullBtn, itemBinding.itemModeRangeBtn
+            ).forEach { announceAsButton(it) }
 
             itemBinding.itemRemoveBtn.setOnClickListener { removeVideoCard(this) }
 
             itemBinding.itemPasteBtn.setOnClickListener {
                 val clip = readClipboardUrl() ?: return@setOnClickListener
                 setUrl(clip)
-                DownloadForegroundService.clearTerminalState()
+                clearDownloadTerminalState()
             }
 
             itemBinding.itemUrlInput.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
-                    DownloadForegroundService.clearTerminalState()
+                    clearDownloadTerminalState()
                     val extracted = TimeUtils.extractYoutubeUrl(s?.toString().orEmpty())
                     if (extracted != null) {
                         scheduleItemFetch(extracted)
@@ -1705,7 +1794,7 @@ class MainActivity : ComponentActivity() {
             itemBinding.itemStartInput.addTextChangedListener(simpleWatcher {
                 if (suppress) return@simpleWatcher
                 rangeEdited = true
-                DownloadForegroundService.clearTerminalState()
+                clearDownloadTerminalState()
                 val s = TimeUtils.parseClockLenient(itemBinding.itemStartInput.text?.toString())
                 val dur = durationSec
                 if (s != null && dur != null && dur > 1L) {
@@ -1733,7 +1822,7 @@ class MainActivity : ComponentActivity() {
             itemBinding.itemEndInput.addTextChangedListener(simpleWatcher {
                 if (suppress) return@simpleWatcher
                 rangeEdited = true
-                DownloadForegroundService.clearTerminalState()
+                clearDownloadTerminalState()
                 val e = TimeUtils.parseClockLenient(itemBinding.itemEndInput.text?.toString())
                 val dur = durationSec
                 if (e != null && dur != null && dur > 1L) {
@@ -1762,7 +1851,7 @@ class MainActivity : ComponentActivity() {
             itemBinding.itemRangeSlider.onRangeChanged = { s, e, fromUser ->
                 if (fromUser && !suppress) {
                     rangeEdited = true
-                    DownloadForegroundService.clearTerminalState()
+                    clearDownloadTerminalState()
                     suppress = true
                     itemBinding.itemStartInput.setText(TimeUtils.formatClock(s))
                     itemBinding.itemEndInput.setText(TimeUtils.formatClock(e))
@@ -1817,7 +1906,7 @@ class MainActivity : ComponentActivity() {
             itemBinding.itemEndInput.setText(end)
             suppress = false
             if (url.isNotEmpty()) setUrl(url)
-            rangeEdited = end.isNotEmpty()
+            rangeEdited = end.isNotEmpty() || (start.isNotEmpty() && start != "00:00")
             switchItemMode(mode)
         }
 
@@ -1843,7 +1932,7 @@ class MainActivity : ComponentActivity() {
             if (itemMode != "full") {
                 switchItemMode("full")
             }
-            DownloadForegroundService.clearTerminalState()
+            clearDownloadTerminalState()
             updateTotalDuration()
         }
 
@@ -1871,7 +1960,7 @@ class MainActivity : ComponentActivity() {
 
         private fun switchItemMode(newMode: String) {
             if (itemMode == newMode) return
-            DownloadForegroundService.clearTerminalState()
+            clearDownloadTerminalState()
             itemMode = newMode
             val isRange = newMode == "range"
             animateSegmentPill(

@@ -25,8 +25,8 @@ android {
         applicationId = "app.ezberle"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "3.0.0"
+        versionCode = 8
+        versionName = "3.0.1"
 
         // Strip 80+ unused locale resource tables from dependencies
         resourceConfigurations += listOf("en", "tr")
@@ -36,8 +36,8 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
-            isUniversalApk = true // one file for every phone
+            include("arm64-v8a")
+            isUniversalApk = false
         }
     }
 

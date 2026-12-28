@@ -80,6 +80,15 @@ class TimeUtilsTest {
         assertEquals("한국어.mp3", TimeUtils.sanitizeFilename("한국어", 1, "mp3"))
         assertEquals("Lecon-dete.mp3", TimeUtils.sanitizeFilename("Leçon d’été 🎧", 1, "mp3"))
         assertEquals("etc-passwd.mp3", TimeUtils.sanitizeFilename("../../etc-passwd", 1, "mp3"))
+        assertEquals("Ders.mp3", TimeUtils.sanitizeFilename("Ders", 1, "../MP3"))
+        assertEquals("Ders.mp3", TimeUtils.sanitizeFilename("Ders", 1, "///"))
+        val prev = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr"))
+            assertEquals("Ders.avi", TimeUtils.sanitizeFilename("Ders", 1, "AVI"))
+        } finally {
+            Locale.setDefault(prev)
+        }
     }
 
     @Test

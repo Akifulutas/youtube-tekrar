@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.io.IOException
+import java.util.Locale
 
 sealed class ImportState {
     object Idle : ImportState()
@@ -42,12 +43,101 @@ object LibraryImporter {
                 IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
             else -> emptyList()
         }
-        // A file:// link could point at this app's own private files
-        return uris.filter { it.scheme == "content" && it.authority?.startsWith("app.ezberle") != true }.distinct()
+        // A file:// link could point at this app's own private files; strip multi-user "0@" prefix too
+        return uris.filter {
+            it.scheme.equals("content", ignoreCase = true) &&
+                it.authority?.substringAfterLast('@')?.startsWith("app.ezberle", ignoreCase = true) != true
+        }.distinct()
     }
 
-    fun start(context: Context, uris: List<Uri>, libraryJson: String?) {
-        if (_state.value is ImportState.Running || uris.isEmpty()) return
+    internal data class ResolvedMedia(val mime: String, val ext: String)
+
+    private val AUDIO_EXT_TO_MIME = mapOf(
+        "mp3" to "audio/mpeg",
+        "m4a" to "audio/mp4",
+        "aac" to "audio/aac",
+        "ogg" to "audio/ogg",
+        "opus" to "audio/opus",
+        "wav" to "audio/wav",
+        "flac" to "audio/flac",
+        "amr" to "audio/amr",
+        "3gp" to "audio/3gpp",
+        "webm" to "audio/webm"
+    )
+
+    private val VIDEO_EXT_TO_MIME = mapOf(
+        "mp4" to "video/mp4",
+        "m4v" to "video/mp4",
+        "mkv" to "video/x-matroska",
+        "webm" to "video/webm",
+        "mov" to "video/quicktime",
+        "3gp" to "video/3gpp"
+    )
+
+    private val MIME_TO_DEFAULT_EXT = mapOf(
+        "audio/mpeg" to "mp3",
+        "audio/mp4" to "m4a",
+        "audio/x-m4a" to "m4a",
+        "audio/aac" to "aac",
+        "audio/ogg" to "ogg",
+        "audio/opus" to "opus",
+        "audio/wav" to "wav",
+        "audio/x-wav" to "wav",
+        "audio/flac" to "flac",
+        "audio/amr" to "amr",
+        "audio/3gpp" to "3gp",
+        "audio/webm" to "webm",
+        "video/mp4" to "mp4",
+        "video/x-matroska" to "mkv",
+        "video/webm" to "webm",
+        "video/quicktime" to "mov",
+        "video/3gpp" to "3gp"
+    )
+
+    private val CONCRETE_MIME = Regex("""^(?:audio|video)/[a-z0-9][a-z0-9.+-]*$""")
+
+    /**
+     * Validates MIME type and picks a safe media extension. The system [resolvedMime] wins over
+     * untrusted [knownMime], wildcards/malformed MIMEs are normalized or rejected, and extensions
+     * are constrained to known audio/video formats.
+     */
+    internal fun resolveMediaType(sourceName: String, resolvedMime: String?, knownMime: String?): ResolvedMedia? {
+        val rawExt = sourceName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val rawSys = resolvedMime?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotEmpty() && it != "*/*" && it != "application/octet-stream" }
+        val sysWildcard = rawSys.takeIf { it == "audio/*" || it == "video/*" }
+        val sysMime = when {
+            rawSys == null || sysWildcard != null -> null
+            CONCRETE_MIME.matches(rawSys) -> rawSys
+            else -> return null
+        }
+        val hintMime = knownMime?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { CONCRETE_MIME.matches(it) }
+            ?.takeIf { sysWildcard == null || it.startsWith(sysWildcard.removeSuffix("*")) }
+
+        val effectiveMime = when {
+            sysMime != null -> sysMime
+            sysWildcard == "video/*" && rawExt in VIDEO_EXT_TO_MIME -> VIDEO_EXT_TO_MIME.getValue(rawExt)
+            sysWildcard == "audio/*" && rawExt in AUDIO_EXT_TO_MIME -> AUDIO_EXT_TO_MIME.getValue(rawExt)
+            sysWildcard == null && rawExt in VIDEO_EXT_TO_MIME && hintMime?.startsWith("audio/") != true ->
+                VIDEO_EXT_TO_MIME.getValue(rawExt)
+            sysWildcard == null && rawExt in AUDIO_EXT_TO_MIME -> AUDIO_EXT_TO_MIME.getValue(rawExt)
+            hintMime != null -> hintMime
+            sysWildcard == "video/*" -> "video/mp4"
+            sysWildcard == "audio/*" -> "audio/mpeg"
+            else -> return null
+        }
+
+        val isVideo = effectiveMime.startsWith("video/")
+        val allowedExts = if (isVideo) VIDEO_EXT_TO_MIME else AUDIO_EXT_TO_MIME
+        val ext = rawExt.takeIf { it in allowedExts }
+            ?: MIME_TO_DEFAULT_EXT[effectiveMime]
+            ?: if (isVideo) "mp4" else "mp3"
+        return ResolvedMedia(effectiveMime, ext)
+    }
+
+    fun start(context: Context, uris: List<Uri>, libraryJson: String?): Boolean {
+        if (_state.value is ImportState.Running || uris.isEmpty()) return false
         val app = context.applicationContext
         _state.value = ImportState.Running(1, uris.size)
         scope.launch {
@@ -64,6 +154,7 @@ object LibraryImporter {
             }
             _state.value = ImportState.Done(added, failed)
         }
+        return true
     }
 
     fun clearResult() {
@@ -74,17 +165,16 @@ object LibraryImporter {
     private fun importOne(app: Context, uri: Uri, known: LibraryItem?): Boolean {
         if (known != null && LibraryRepository.snapshot(app).any { it.isSameRecording(known) }) return false
 
-        val sourceName = known?.displayName ?: queryName(app, uri) ?: uri.lastPathSegment.orEmpty()
-        val mime = (known?.mimeType ?: app.contentResolver.getType(uri)).orEmpty()
-        val isVideo = mime.startsWith("video/") || sourceName.endsWith(".mp4", ignoreCase = true)
-        if (!isVideo && !mime.startsWith("audio/")) throw IOException("not audio or video")
-        val ext = sourceName.substringAfterLast('.', "").lowercase().takeIf { it.length in 2..4 }
-            ?: if (isVideo) "mp4" else "mp3"
+        val queriedName = queryName(app, uri)
+        val probeName = queriedName ?: known?.displayName ?: uri.lastPathSegment.orEmpty()
+        val resolved = resolveMediaType(probeName, app.contentResolver.getType(uri), known?.mimeType)
+            ?: throw IOException("not audio or video")
+        val sourceName = known?.displayName ?: probeName
         val title = known?.title ?: LibraryRepository.cleanTitleFromFilename(sourceName)
         val repeats = known?.repeats ?: LibraryRepository.extractRepeatsFromFilename(sourceName)
 
         var size = 0L
-        val saved = MediaEngine.saveToDownloads(app, TimeUtils.sanitizeFilename(title, repeats, ext), mime) { out ->
+        val saved = MediaEngine.saveToDownloads(app, TimeUtils.sanitizeFilename(title, repeats, resolved.ext), resolved.mime) { out ->
             val input = app.contentResolver.openInputStream(uri) ?: throw IOException("cannot read")
             size = input.use { it.copyTo(out, 1 shl 20) }
             if (size == 0L) throw IOException("empty file")
@@ -94,7 +184,7 @@ object LibraryImporter {
             title = title,
             displayName = saved.displayName,
             uri = saved.uri,
-            mimeType = mime,
+            mimeType = resolved.mime,
             estimatedDurationSec = known?.durationSec ?: 0L,
             sizeBytes = size,
             repeats = repeats,

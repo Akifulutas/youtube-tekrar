@@ -1,7 +1,9 @@
 package app.ezberle
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
+import java.util.Locale
 
 class LibraryRepositoryTest {
 
@@ -57,5 +59,75 @@ class LibraryRepositoryTest {
         assertEquals(true, old.copy(uriString = "content://new/9", title = "Yeni ad").isSameRecording(old))
         assertEquals(false, old.copy(repeats = 9).isSameRecording(old))
         assertEquals(false, old.copy(createdAtMs = 0L).isSameRecording(old.copy(createdAtMs = 0L)))
+    }
+
+    @Test
+    fun importMediaResolutionValidatesMimeAndExtension() {
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/mpeg", "mp3"),
+            LibraryImporter.resolveMediaType("Ders 1.02", "audio/mpeg", null)
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/mp4", "m4a"),
+            LibraryImporter.resolveMediaType("Dr. Ali", "audio/mp4; codecs=mp4a", null)
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("video/mp4", "mp4"),
+            LibraryImporter.resolveMediaType("clip.mp4", null, null)
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/mp4", "m4a"),
+            LibraryImporter.resolveMediaType("voice.m4a", "application/octet-stream", null)
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/webm", "webm"),
+            LibraryImporter.resolveMediaType("clip.webm", null, "audio/webm")
+        )
+        // Untrusted EXTRA_LIBRARY MIME cannot smuggle non-media files or arbitrary extensions
+        assertNull(
+            LibraryImporter.resolveMediaType("update.apk", "application/vnd.android.package-archive", "audio/mpeg")
+        )
+        assertNull(
+            LibraryImporter.resolveMediaType("page.html", "text/html", "video/mp4")
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/mpeg", "mp3"),
+            LibraryImporter.resolveMediaType("update.apk", "audio/mpeg", "audio/mpeg")
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/mpeg", "mp3"),
+            LibraryImporter.resolveMediaType("a.b/c", "audio/mpeg", null)
+        )
+        // Wildcard and malformed MIMEs are never persisted verbatim
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/mpeg", "mp3"),
+            LibraryImporter.resolveMediaType("recording", "audio/*", null)
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("video/mp4", "mp4"),
+            LibraryImporter.resolveMediaType("clip", "video/*", null)
+        )
+        assertEquals(
+            LibraryImporter.ResolvedMedia("audio/mp4", "m4a"),
+            LibraryImporter.resolveMediaType("voice.m4a", "audio/*", null)
+        )
+        assertNull(LibraryImporter.resolveMediaType("clip", "audio/", null))
+        assertNull(LibraryImporter.resolveMediaType("clip", "audio/foo\r\nbar", null))
+        assertNull(LibraryImporter.resolveMediaType("clip", null, "audio/bad space"))
+        assertNull(LibraryImporter.resolveMediaType("clip", null, "audio/*"))
+    }
+
+    @Test
+    fun importMediaResolutionWorksUnderTurkishLocale() {
+        val prev = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr"))
+            assertEquals(
+                LibraryImporter.ResolvedMedia("video/mp4", "mp4"),
+                LibraryImporter.resolveMediaType("CLIP.MP4", "VIDEO/MP4", null)
+            )
+        } finally {
+            Locale.setDefault(prev)
+        }
     }
 }

@@ -4,7 +4,6 @@
     android:layout_height="wrap_content"
     android:layout_marginBottom="12dp"
     android:background="@drawable/bg_multi_item"
-    android:saveEnabled="false"
     android:orientation="vertical"
     android:padding="13dp">
 
@@ -75,6 +74,7 @@
             android:imeOptions="actionDone"
             android:inputType="textUri"
             android:maxLines="1"
+            android:saveEnabled="false"
             android:singleLine="true"
             android:textColor="@color/ink"
             android:textColorHint="@color/ink_muted"
@@ -224,6 +224,7 @@
                     android:hint="00:00"
                     android:digits="0123456789:"
                     android:inputType="number"
+                    android:saveEnabled="false"
                     android:selectAllOnFocus="true"
                     android:maxLines="1"
                     android:singleLine="true"
@@ -269,6 +270,7 @@
                     android:hint="05:00"
                     android:digits="0123456789:"
                     android:inputType="number"
+                    android:saveEnabled="false"
                     android:selectAllOnFocus="true"
                     android:maxLines="1"
                     android:singleLine="true"

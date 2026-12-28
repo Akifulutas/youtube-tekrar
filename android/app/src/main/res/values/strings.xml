@@ -119,6 +119,7 @@
     <!-- Import from another app -->
     <string name="import_running">Adding %1$d/%2$d…</string>
     <string name="import_title">Add to your library?</string>
+    <string name="import_busy">An import is already running.</string>
 
     <!-- Units -->
     <string name="unit_seconds">%1$d sec</string>

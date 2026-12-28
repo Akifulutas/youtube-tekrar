@@ -10,19 +10,26 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 sealed class JobState {
     object Idle : JobState()
@@ -40,7 +47,9 @@ sealed class JobState {
 class DownloadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var activeJob: Job? = null
+    private var latestStartId: Int = 0
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -51,13 +60,18 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         when (intent?.action) {
             ACTION_CANCEL -> {
                 MediaEngine.cancelCurrent()
                 activeJob?.cancel()
+                activeJob = null
+                mainHandler.removeCallbacksAndMessages(null)
+                releaseWakeLock()
                 _state.value = JobState.Idle
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                cancelNotification()
+                stopSelf(latestStartId)
                 return START_NOT_STICKY
             }
 
@@ -88,21 +102,28 @@ class DownloadForegroundService : Service() {
                 acquireWakeLock()
                 _state.value = JobState.Running(preparing, -1)
 
-                activeJob = serviceScope.launch {
+                lateinit var job: Job
+                job = serviceScope.launch(start = CoroutineStart.LAZY) {
+                    var terminalState: JobState? = null
                     try {
-                        val result = runInterruptible {
-                            MediaEngine.downloadMergeAndRepeat(
-                                context = applicationContext,
-                                sources = sources,
-                                repeats = repeats,
-                                format = format,
-                                onProgress = { text, pct ->
-                                    if (isActive) {
-                                        _state.value = JobState.Running(text, pct)
-                                        updateNotification(text, pct)
+                        // Process-wide mutex keeps cancelled runs from overlapping with a new download
+                        val result = engineMutex.withLock {
+                            runInterruptible {
+                                MediaEngine.downloadMergeAndRepeat(
+                                    context = applicationContext,
+                                    sources = sources,
+                                    repeats = repeats,
+                                    format = format,
+                                    onProgress = { text, pct ->
+                                        mainHandler.post {
+                                            if (activeJob === job) {
+                                                _state.value = JobState.Running(text, pct)
+                                                updateNotification(text, pct)
+                                            }
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                         val libItem = LibraryRepository.recordGeneratedItem(
                             context = applicationContext,
@@ -114,7 +135,7 @@ class DownloadForegroundService : Service() {
                             sizeBytes = result.sizeBytes,
                             repeats = result.repeats
                         )
-                        _state.value = JobState.Success(
+                        terminalState = JobState.Success(
                             uri = result.uri,
                             displayName = result.displayName,
                             mimeType = result.mimeType,
@@ -122,22 +143,28 @@ class DownloadForegroundService : Service() {
                             libraryItem = libItem
                         )
                     } catch (err: Throwable) {
-                        // After a cancel the state is already Idle and may belong to a newer download
-                        if (isActive) {
-                            _state.value = if (err is MediaEngine.UserCanceledException) {
-                                JobState.Idle
-                            } else {
-                                JobState.Error(
-                                    (err as? MediaEngine.FriendlyException)?.message ?: getString(R.string.error_generic)
-                                )
-                            }
+                        terminalState = if (err is CancellationException || err is MediaEngine.UserCanceledException) {
+                            JobState.Idle
+                        } else {
+                            JobState.Error(
+                                (err as? MediaEngine.FriendlyException)?.message ?: getString(R.string.error_generic)
+                            )
                         }
                     } finally {
-                        releaseWakeLock()
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
+                        withContext(NonCancellable + Dispatchers.Main.immediate) {
+                            if (activeJob === job) {
+                                activeJob = null
+                                mainHandler.removeCallbacksAndMessages(null)
+                                terminalState?.let { _state.value = it }
+                                releaseWakeLock()
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                                stopSelf(latestStartId)
+                            }
+                        }
                     }
                 }
+                activeJob = job
+                job.start()
             }
         }
         return START_NOT_STICKY
@@ -147,13 +174,22 @@ class DownloadForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         MediaEngine.cancelCurrent()
         activeJob?.cancel()
+        activeJob = null
+        mainHandler.removeCallbacksAndMessages(null)
+        releaseWakeLock()
         _state.value = JobState.Error(getString(R.string.error_timeout))
         stopForeground(STOP_FOREGROUND_REMOVE)
+        cancelNotification()
         stopSelf()
     }
 
     override fun onDestroy() {
-        if (activeJob?.isActive == true) MediaEngine.cancelCurrent()
+        if (activeJob?.isActive == true) {
+            MediaEngine.cancelCurrent()
+            if (_state.value is JobState.Running) _state.value = JobState.Idle
+        }
+        activeJob = null
+        mainHandler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
@@ -238,6 +274,14 @@ class DownloadForegroundService : Service() {
         }
     }
 
+    private fun cancelNotification() {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIF_ID)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -260,6 +304,7 @@ class DownloadForegroundService : Service() {
         const val EXTRA_REPEATS = "extra_repeats"
         const val EXTRA_FORMAT = "extra_format"
 
+        private val engineMutex = Mutex()
         private val _state = MutableStateFlow<JobState>(JobState.Idle)
         val state: StateFlow<JobState> = _state
 

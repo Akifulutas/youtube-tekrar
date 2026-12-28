@@ -17,6 +17,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 
 data class LibraryItem(
@@ -48,7 +49,9 @@ object LibraryRepository {
 
     fun loadFast(context: Context) {
         val app = context.applicationContext
-        _items.value = synchronized(lock) { readStoreLocked(app) }.sortedByDescending { it.createdAtMs }
+        synchronized(lock) {
+            _items.value = readStoreLocked(app).sortedByDescending { it.createdAtMs }
+        }
     }
 
     /** Slow; call from a worker thread. Drops entries whose file is gone and adds files it finds. */
@@ -63,9 +66,11 @@ object LibraryRepository {
             if (item.durationSec > 0L) item else item.copy(durationSec = probeDurationSec(app, Uri.parse(item.uriString)))
         }
 
-        _items.value = synchronized(lock) {
+        synchronized(lock) {
             val now = readStoreLocked(app)
-            mergeScan(before, scanned, now).also { if (it != now) writeStoreLocked(app, it) }
+            val merged = mergeScan(before, scanned, now)
+            if (merged != now) writeStoreLocked(app, merged)
+            _items.value = merged
         }
     }
 
@@ -119,13 +124,12 @@ object LibraryRepository {
             lastPositionMs = lastPositionMs.coerceAtLeast(0L)
         )
 
-        val updated = synchronized(lock) {
+        synchronized(lock) {
             val current = readStoreLocked(appContext).filterNot { it.uriString == newItem.uriString }
             val next = (listOf(newItem) + current).sortedByDescending { it.createdAtMs }
             writeStoreLocked(appContext, next)
-            next
+            _items.value = next
         }
-        _items.value = updated
         return newItem
     }
 
@@ -136,7 +140,7 @@ object LibraryRepository {
         if (uriString.isBlank()) return
         val appContext = context.applicationContext
         val safePos = positionMs.coerceAtLeast(0L)
-        val updated = synchronized(lock) {
+        synchronized(lock) {
             val current = readStoreLocked(appContext)
             var changed = false
             val next = current.map { item ->
@@ -147,11 +151,10 @@ object LibraryRepository {
                     item
                 }
             }
-            if (changed) writeStoreLocked(appContext, next)
-            if (changed) next else null
-        }
-        if (updated != null) {
-            _items.value = updated
+            if (changed) {
+                writeStoreLocked(appContext, next)
+                _items.value = next
+            }
         }
     }
 
@@ -161,7 +164,7 @@ object LibraryRepository {
         if (title.isEmpty()) return
         val appContext = context.applicationContext
         val newFileName = renameMediaStoreFile(appContext, item, title)
-        val updated = synchronized(lock) {
+        synchronized(lock) {
             val next = readStoreLocked(appContext).map {
                 if (it.uriString == item.uriString) {
                     it.copy(title = title, displayName = newFileName ?: it.displayName)
@@ -170,9 +173,8 @@ object LibraryRepository {
                 }
             }
             writeStoreLocked(appContext, next)
-            next
+            _items.value = next
         }
-        _items.value = updated
     }
 
     /** The content URI stays valid after this. Returns the resulting file name, null if unchanged. */
@@ -207,9 +209,10 @@ object LibraryRepository {
         }
         if (isUriAccessible(appContext, item.uriString)) return false
 
-        _items.value = synchronized(lock) {
-            readStoreLocked(appContext).filterNot { it.uriString == item.uriString }
-                .also { writeStoreLocked(appContext, it) }
+        synchronized(lock) {
+            val next = readStoreLocked(appContext).filterNot { it.uriString == item.uriString }
+            writeStoreLocked(appContext, next)
+            _items.value = next
         }
         return true
     }
@@ -333,7 +336,7 @@ object LibraryRepository {
     }
 
     private fun isSupportedMedia(name: String, mime: String): Boolean {
-        val lower = name.lowercase()
+        val lower = name.lowercase(Locale.ROOT)
         return mime.startsWith("audio/", true) ||
             mime.startsWith("video/", true) ||
             lower.endsWith(".mp3") ||

@@ -306,7 +306,7 @@ object MediaEngine {
         ensureInitialized(app) { onProgress(it, -1) }
 
         val workDir = File(app.externalCacheDir ?: app.cacheDir, "work/${UUID.randomUUID()}")
-        if (!workDir.mkdirs()) throw IOException(app.getString(R.string.error_space))
+        if (!workDir.mkdirs()) throw FriendlyException(app.getString(R.string.error_space))
 
         val isMulti = sources.size > 1
         fun step(idx: Int, text: String) =

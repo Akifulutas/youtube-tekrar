@@ -149,6 +149,7 @@ object TimeUtils {
             .trimEnd { it.isHighSurrogate() || it == '-' }
             .ifEmpty { "ezberle" }
         val suffix = if (repeats > 1) "-${repeats}x" else ""
-        return "$name$suffix.$ext"
+        val cleanExt = ext.lowercase(Locale.ROOT).filter { it in 'a'..'z' || it in '0'..'9' }.ifEmpty { "mp3" }
+        return "$name$suffix.$cleanExt"
     }
 }
